@@ -7110,10 +7110,13 @@ impl Brain {
             if self.trade_look.is_none() || !trading {
                 // (A buy sent just before the user had the PC, or turned trading off.)
                 if let Some(b) = self.trade_buy.take()
-                    && b.sent.is_some()
+                    && let Some(sent) = b.sent
                 {
                     if deal.value == Some(b.key.value) && deal.stock.is_some_and(|n| n > b.stock) {
                         self.bought_one(b);
+                    } else if now.duration_since(sent) < TRADE_BUY_WAIT {
+                        self.trade_buy = Some(b);
+                        return wait("Waiting for the purchase to show");
                     } else {
                         self.trade_paused = Some(now + TRADE_PAUSE);
                     }

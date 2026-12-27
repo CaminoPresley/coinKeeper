@@ -12899,6 +12899,35 @@ missing_requirements_960x540 1.6 |
     }
 
     #[test]
+    fn a_buy_sent_before_trading_went_off_is_waited_for() {
+        let t0 = Instant::now();
+        let t = |ms: u64| t0 + Duration::from_millis(ms);
+        let cheap = at_big("buy_cheap_big_hud_960x540");
+        let offers = at_big("market_offers_big_hud_960x540");
+        let rules = Settings {
+            market_slot_max_price: 0,
+            ..cheap_rules()
+        };
+        let mut b = real_brain(rules.clone());
+        press(&mut b, &quiet_listings(), t(0));
+        press(&mut b, &offers, t(2_000));
+        b.observe(&cheap);
+        b.observe(&cheap);
+        assert_eq!(press(&mut b, &cheap, t(4_000)).1, Intent::MarketBuy);
+        b.set_settings(Settings {
+            trade_mode: coinkeeper::types::TradeMode::Off,
+            ..rules
+        });
+        // Not in stock yet a second later: too soon to say it wasn't sold.
+        let a = b.decide(&cheap, t(5_000));
+        assert!(matches!(a, Action::Wait(_)), "{a:?}");
+        let mut after = cheap.clone();
+        after.buy.as_mut().unwrap().stock = Some(1);
+        assert_eq!(press(&mut b, &after, t(6_000)).1, Intent::Close);
+        assert_eq!(b.take_bought().len(), 1);
+    }
+
+    #[test]
     fn trades_only_by_its_settings() {
         let t0 = Instant::now();
         let t = |s: u64| t0 + Duration::from_secs(s);
