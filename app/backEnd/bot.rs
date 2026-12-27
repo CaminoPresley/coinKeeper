@@ -1460,7 +1460,7 @@ pub struct NoProgress {
     looked: Option<Instant>,
 }
 
-pub const IDLE_RESTART_AFTER: Duration = Duration::from_secs(10 * 60);
+pub const IDLE_RESTART_AFTER: Duration = Duration::from_secs(2 * 60);
 /// Looks at the game this far apart mean the bot wasn't running in between.
 pub const IDLE_LOOK_GAP: Duration = Duration::from_secs(60);
 
