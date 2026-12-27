@@ -7139,7 +7139,7 @@ missing_requirements_960x540 1.6 |
 
     #[test]
     fn two_minutes_with_nothing_done_restarts_the_game() {
-        use coinkeeper::bot::{IDLE_LOOK_GAP, IDLE_RESTART_AFTER, NoProgress};
+        use coinkeeper::bot::{IDLE_LOOK_GAP, IDLE_RESTART_AFTER, IDLE_SETTLE, NoProgress};
         assert_eq!(IDLE_RESTART_AFTER, Duration::from_secs(2 * 60));
         let on = Settings::default();
         assert!(on.stuck_restart_secs > 0);
@@ -7155,7 +7155,7 @@ missing_requirements_960x540 1.6 |
         let watch = |idle: &mut NoProgress, from: u64, to: u64, s_: &Settings, r: &Reading| {
             let mut due = false;
             for n in (from..=to).step_by(10) {
-                due = idle.due(s(n), s_, Some(r));
+                due = idle.due(s(n), s_, Some(r), false);
             }
             due
         };
@@ -7185,9 +7185,18 @@ missing_requirements_960x540 1.6 |
         let back = 100 + IDLE_LOOK_GAP.as_secs() + 3_600;
         assert!(!watch(&mut idle, back, back + 110, &on, &shop));
         assert!(watch(&mut idle, back + 120, back + 120, &on, &shop));
-        // Nor is the time before the first look.
+        // (The game loading before the first look does count.)
         let mut idle = NoProgress::new(t0);
-        assert!(idle.due(s(140), &on, Some(&shop)));
+        assert!(idle.due(s(140), &on, Some(&shop), false));
+
+        // A sale or purchase clicked in the last second is seen through first, but not for ever.
+        let settle = IDLE_SETTLE.as_secs();
+        let mut idle = NoProgress::new(t0);
+        assert!(!watch(&mut idle, 0, 110, &on, &shop));
+        assert!(!idle.due(s(120), &on, Some(&shop), true));
+        assert!(!idle.due(s(119 + settle), &on, Some(&shop), true));
+        assert!(idle.due(s(119 + settle), &on, Some(&shop), false));
+        assert!(idle.due(s(120 + settle), &on, Some(&shop), true));
     }
 
     #[test]
@@ -7219,22 +7228,22 @@ missing_requirements_960x540 1.6 |
             // An hour waiting on the setting, looking every 10 s: no restart.
             let mut idle = NoProgress::new(t0);
             for n in (0..=3_600).step_by(10) {
-                assert!(!idle.due(s(n), &on, Some(wait)), "{n} s");
+                assert!(!idle.due(s(n), &on, Some(wait), false), "{n} s");
             }
             // Fixed: two minutes from then on.
             for n in (3_610..3_720).step_by(10) {
-                assert!(!idle.due(s(n), &on, Some(&shop)), "{n} s");
+                assert!(!idle.due(s(n), &on, Some(&shop), false), "{n} s");
             }
-            assert!(idle.due(s(3_720), &on, Some(&shop)));
+            assert!(idle.due(s(3_720), &on, Some(&shop), false));
             // Waiting on the setting, then the PC asleep for an hour: the first look after
             // (last having read the setting screen) restarts nothing.
             let mut idle = NoProgress::new(t0);
-            assert!(!idle.due(s(10), &on, Some(wait)));
-            assert!(!idle.due(s(3_610), &on, Some(wait)));
+            assert!(!idle.due(s(10), &on, Some(wait), false));
+            assert!(!idle.due(s(3_610), &on, Some(wait), false));
             // ... even with looks closer together than a sleep would leave.
             let mut idle = NoProgress::new(t0);
             for n in (0..=3_600).step_by(IDLE_LOOK_GAP.as_secs() as usize / 2) {
-                assert!(!idle.due(s(n), &on, Some(wait)), "{n} s");
+                assert!(!idle.due(s(n), &on, Some(wait), false), "{n} s");
             }
         }
     }
