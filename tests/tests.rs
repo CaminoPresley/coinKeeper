@@ -379,7 +379,9 @@ mod stats {
         c.shows(30_250_000, 0);
         assert_eq!(c.earned(), 10_000);
         c.shows(30_270_000, 2).shows(3_027_000, 3); // a dropped digit
-        c.shows(30_280_000, 2).shows(30_080_000, 15); // 200k spent
+        c.shows(30_280_000, 2);
+        c.s.build_gold_spent += 200_000;
+        c.shows(30_080_000, 15);
         c.shows(30_090_000, 0).looks(None, 5, 500);
         assert_eq!(c.earned(), 50_000);
         assert_eq!(c.s.gold, Some(30_090_000));
@@ -461,6 +463,7 @@ mod stats {
         // A trade worth many times what it has, then nearly all of it spent, then another.
         c.shows(90_000, 70);
         assert_eq!(c.earned(), 89_000);
+        c.s.build_gold_spent += 78_000;
         c.shows(12_000, 70).shows(95_000, 70);
         assert_eq!(c.earned(), 89_000 + 83_000);
         // Sales faster than a jump settles aren't lost.
@@ -472,6 +475,7 @@ mod stats {
         // Sales right after a purchase.
         let mut c = Counter::new();
         c.shows(46_460_000, 60).shows(46_160_000, 4);
+        c.s.build_gold_spent += 300_000;
         c.shows(46_180_000, 4).shows(46_200_000, 20);
         assert_eq!((c.earned(), c.s.gold), (40_000, Some(46_200_000)));
         // Gold that rose while the counter was hidden (looks go on without it).
@@ -509,6 +513,93 @@ mod stats {
         assert_eq!(c.earned(), 30_000);
         let gold: Vec<u64> = h.samples.iter().map(|x| x.gold).collect();
         assert_eq!(gold.iter().sum::<u64>(), 30_000, "{gold:?}");
+    }
+
+    #[test]
+    fn gold_spent_and_market_gold_are_told_from_misreads() {
+        // A trade paid, then as much spent: earned all the same. Then the other way around.
+        let mut c = Counter::new();
+        c.shows(46_460_000, 180);
+        c.s.market_gold += 200_000;
+        c.shows(46_660_000, 160);
+        c.s.build_gold_spent += 200_000;
+        c.shows(46_460_000, 260);
+        assert_eq!(c.earned(), 200_000);
+        c.s.trade_gold_spent += 200_000;
+        c.shows(46_260_000, 160);
+        c.s.market_gold += 200_000;
+        c.shows(46_460_000, 260);
+        assert_eq!(c.earned(), 400_000);
+        // A small purchase shows before it is reported, one after; sales go on.
+        c.shows(46_440_000, 3);
+        c.s.build_gold_spent += 20_000;
+        c.shows(46_450_000, 60);
+        c.s.build_gold_spent += 20_000;
+        c.shows(46_450_000, 2).shows(46_430_000, 200);
+        assert_eq!(c.earned(), 410_000);
+        // A big trade doubles a shop's gold.
+        let mut c = Counter::new();
+        c.shows(2_000_000, 90);
+        c.s.market_gold += 3_000_000;
+        c.shows(5_000_000, 90);
+        assert_eq!(c.earned(), 3_000_000);
+    }
+
+    #[test]
+    fn a_misread_ends_with_what_really_came_in() {
+        // One digit wrong, and gold came in meanwhile.
+        let mut c = Counter::new();
+        c.shows(42_660_000, 60).shows(42_860_000, 15);
+        c.shows(42_720_000, 60);
+        assert_eq!(c.earned(), 60_000);
+        // Its last digit, over and over.
+        let mut c = Counter::new();
+        c.shows(37_280_000, 60);
+        for _ in 0..50 {
+            c.shows(37_290_000, 1).shows(37_280_000, 5);
+            c.shows(37_270_000, 1).shows(37_280_000, 5);
+        }
+        assert_eq!(c.earned(), 0);
+        // A digit too many never counts, not even while it lasts (the app may be closed then).
+        let mut c = Counter::new();
+        c.shows(46_460_000, 90).shows(446_460_000, 660);
+        assert_eq!(c.earned(), 0);
+        c.shows(446_480_000, 300).shows(46_480_000, 300);
+        assert_eq!((c.earned(), c.s.gold), (20_000, Some(46_480_000)));
+        // A small shop's first sales.
+        let mut c = Counter::new();
+        for gold in [10_000, 10_500, 11_000, 11_500, 12_000] {
+            c.shows(gold, 4);
+        }
+        assert_eq!(c.earned(), 2_000);
+        // However short the user's turn was, what came in then isn't the bot's.
+        let mut c = Counter::new();
+        c.shows(46_460_000, 150);
+        c.s.away();
+        c.now += Duration::from_secs(30);
+        c.shows(48_460_000, 100).shows(48_470_000, 100);
+        assert_eq!((c.earned(), c.s.gold), (10_000, Some(48_470_000)));
+    }
+
+    #[test]
+    fn auto_plays_a_round_again_when_its_gold_was_misread() {
+        let (mut h, mut s) = (History::default(), Settings::default());
+        s.tuning = Tuning::Auto;
+        s.auto_every_mins = 24;
+        let mut c = Counter::new();
+        let mut now = 1_800_000_000;
+        let mut blocks = Vec::new();
+        for (gold, secs) in [(46_460_000, 200), (49_460_000, 300), (46_460_000, 15)] {
+            for _ in 0..secs {
+                now += 1;
+                c.shows(gold, 1);
+                c.s.session_secs += 1;
+                h.tick(now, &c.s, true, &mut s);
+            }
+            blocks.push(h.test.as_ref().map_or(0, |t| t.blocks.len()));
+        }
+        assert!(blocks[1] > 0 && blocks[2] == 0, "{blocks:?}");
+        assert_eq!(h.samples.iter().map(|x| x.gold).sum::<u64>(), 0);
     }
 
     fn sample(t: u64, gold: u64) -> stats::Sample {
@@ -629,6 +720,26 @@ mod stats {
             let h = reload(&h, &format!("history-small-{n}.json"));
             assert!(h.samples.iter().all(|s| !s.gold_misread), "{golds:?}");
         }
+        // Too few samples to tell what is usual, but no shop earns this.
+        let mut h = History::default();
+        for (i, gold) in [10_000, 400_010_000, 10_000].into_iter().enumerate() {
+            h.samples.push(sample(start + i as u64 * 300, gold));
+        }
+        let h = reload(&h, "history-few.json");
+        assert_eq!(h.rate(Metric::Gold, 0, start + 900), Some(120_000.0));
+        // Gold the market is known to have paid stands, whatever else was misread.
+        let mut h = History::default();
+        for i in 0..10 {
+            h.samples.push(sample(start + i * 300, 10_000));
+        }
+        (h.samples[3].gold, h.samples[3].market_gold) = (20_200_000, 20_000_000);
+        (h.samples[5].gold, h.samples[5].market_gold) = (30_359_970, 30_359_970);
+        h.samples[6].gold = u64::MAX;
+        let h = reload(&h, "history-market.json");
+        let marked: Vec<bool> = h.samples.iter().map(|s| s.gold_misread).collect();
+        assert_eq!((0..10).filter(|&i| marked[i]).collect::<Vec<_>>(), [3, 6]);
+        let gold = h.rate(Metric::Gold, 0, start + 3_000).unwrap();
+        assert_eq!(gold, (50_359_970.0 + 70_000.0) * 12.0 / 9.0);
         // Long and quiet, then the sale of a lifetime.
         let mut h = History::default();
         for i in 1..=300 {

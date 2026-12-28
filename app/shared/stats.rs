@@ -34,6 +34,8 @@ const TICK_GAP_MAX: u64 = 60;
 const MISREAD_TIMES: u64 = 4;
 const MISREAD_AROUND: usize = 6;
 const MISREAD_FROM: u64 = 70_000;
+/// With too few samples to tell what is usual, only one like this is: "46M" read as "446M".
+const MISREAD_FEW: (u64, u64) = (10_000_000, 1_000);
 /// A test's verdict is checked for misread gold over its first seconds of play (two rounds at
 /// the usual `auto_every_mins`).
 const VERDICT_SECS: u64 = 2 * 3600;
@@ -280,6 +282,7 @@ pub enum Metric {
 impl Metric {
     fn of(self, s: &Sample) -> f64 {
         match self {
+            Metric::Gold if s.gold_misread => s.market_gold as f64,
             Metric::Gold => s.gold as f64,
             Metric::Customers => s.customers.into(),
             Metric::Crafts => s.crafts.into(),
@@ -289,7 +292,7 @@ impl Metric {
 
     /// Does `s` say anything about it?
     fn known(self, s: &Sample) -> bool {
-        self != Metric::Gold || !s.gold_misread
+        self != Metric::Gold || !s.gold_misread || s.market_gold > 0
     }
 }
 
@@ -498,7 +501,7 @@ impl History {
             .filter(|&i| own(&self.samples[i]) > 0)
             .collect();
         let mut misread: Vec<usize> = (old.iter().copied())
-            .filter(|&i| cut_off(self.samples[i].gold))
+            .filter(|&i| cut_off(own(&self.samples[i])))
             .collect();
         for (n, &i) in earning.iter().enumerate() {
             let around = n.saturating_sub(MISREAD_AROUND)..=n + MISREAD_AROUND;
@@ -506,13 +509,15 @@ impl History {
                 .filter_map(|m| earning.get(m))
                 .map(|&j| own(&self.samples[j]))
                 .collect();
-            if usual.len() < MISREAD_AROUND {
-                continue;
-            }
+            let (from, times) = match usual.len() {
+                0 | 1 => continue,
+                2..MISREAD_AROUND => MISREAD_FEW,
+                _ => (MISREAD_FROM, MISREAD_TIMES),
+            };
             usual.sort_unstable();
             let usual = usual[usual.len() / 2];
             let gold = own(&self.samples[i]);
-            if gold >= usual * MISREAD_TIMES && gold >= usual + MISREAD_FROM {
+            if gold >= usual.saturating_mul(times) && gold >= usual.saturating_add(from) {
                 misread.push(i);
             }
         }
@@ -660,6 +665,13 @@ impl History {
         let mut back = mark.gold_earned.saturating_sub(stats.gold_earned);
         let fixed = back > 0;
         mark.gold_earned -= back;
+        if back >= MISREAD_FROM
+            && let Some(t) = &mut self.test
+        {
+            // Finished blocks may have counted it: play this round again.
+            t.blocks.clear();
+            t.running = None;
+        }
         for s in self.samples.iter_mut().rev() {
             if back == 0 {
                 break;

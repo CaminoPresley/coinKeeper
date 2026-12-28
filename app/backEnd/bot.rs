@@ -1055,6 +1055,7 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
             stuck = Stuck::new(&settings);
             idle.reset(Instant::now());
             brain.paused();
+            ctl.stats(BotStats::away);
             circles = Circles::new();
             ctl.sleep(Duration::from_millis(250));
             continue;
