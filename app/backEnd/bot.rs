@@ -1427,7 +1427,7 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
             s.fps = rate.per_sec();
             s.energy_pct = reading.energy_pct.or(s.energy_pct);
             s.shop_level = reading.shop_level.or(s.shop_level);
-            s.see_gold(reading.gold);
+            s.see_gold(reading.gold, seen_at);
             s.gems = reading.gems.or(s.gems);
             s.needs_player = brain.needs_player(seen_at);
         });

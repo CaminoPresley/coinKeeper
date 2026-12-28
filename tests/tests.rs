@@ -312,6 +312,7 @@ mod settings {
 mod stats {
     use coinkeeper::stats::{self, History, Knob, Metric, Outcome, SAMPLE_SECS};
     use coinkeeper::types::{AutoScope, BotStats, Settings, Tuning};
+    use std::time::{Duration, Instant};
 
     #[test]
     fn student_t_tail_matches_tables() {
@@ -338,31 +339,289 @@ mod stats {
         assert!(stats::welch(&[1.0], &better).is_none());
     }
 
+    /// The gold counter as the bot looks at it over time.
+    struct Counter {
+        s: BotStats,
+        now: Instant,
+    }
+
+    impl Counter {
+        fn new() -> Self {
+            Self {
+                s: BotStats::default(),
+                now: Instant::now(),
+            }
+        }
+
+        /// It reads `gold` for `secs`, one look every `every_ms`.
+        fn looks(&mut self, gold: Option<u64>, secs: u64, every_ms: u64) -> &mut Self {
+            for _ in 0..(secs * 1000 / every_ms).max(1) {
+                self.now += Duration::from_millis(every_ms);
+                self.s.see_gold(gold, self.now);
+            }
+            self
+        }
+
+        fn shows(&mut self, gold: u64, secs: u64) -> &mut Self {
+            self.looks(Some(gold), secs, 500)
+        }
+
+        fn earned(&self) -> u64 {
+            self.s.gold_earned
+        }
+    }
+
     #[test]
     fn gold_earned_counts_rises_not_spending_or_misreads() {
-        let mut s = BotStats::default();
-        for g in [
-            30_240_000, 30_250_000, 30_250_000, 30_270_000, // +30k
-            3_027_000,  // a dropped digit: not trusted
-            30_280_000, // +10k
-            30_080_000, // 200k spent: not earned
-            30_090_000, // +10k
+        let mut c = Counter::new();
+        c.shows(30_240_000, 20);
+        // Small rises count at once.
+        c.shows(30_250_000, 0);
+        assert_eq!(c.earned(), 10_000);
+        c.shows(30_270_000, 2).shows(3_027_000, 3); // a dropped digit
+        c.shows(30_280_000, 2).shows(30_080_000, 15); // 200k spent
+        c.shows(30_090_000, 0).looks(None, 5, 500);
+        assert_eq!(c.earned(), 50_000);
+        assert_eq!(c.s.gold, Some(30_090_000));
+        // A real big change that lasts is believed, and counted once.
+        c.shows(40_000_000, 5);
+        assert_eq!((c.earned(), c.s.gold), (50_000, Some(30_090_000)));
+        c.shows(40_000_000, 10).shows(40_010_000, 5);
+        assert_eq!(c.earned(), 50_000 + 9_910_000 + 10_000);
+        assert_eq!(c.s.gold, Some(40_010_000));
+    }
+
+    #[test]
+    fn misread_gold_is_never_earned_however_long_it_lasts() {
+        // (Real ones: a digit too many, cut off, one digit wrong. Up and down.)
+        let cases = [
+            (46_460_000, 446_460_000),
+            (30_360_000, 30),
+            (31_430_000, 31),
+            (30_360_000, 3_036),
+            (46_460_000, 4_646_000),
+            (46_460_000, 46_860_000),
+            (46_460_000, 45_460_000),
+        ];
+        for (real, wrong) in cases {
+            for secs in [0, 1, 8, 30, 90, 240] {
+                for every in [100, 700, 4_000] {
+                    let what = format!("{real} read as {wrong} for {secs} s, looks {every} ms");
+                    let mut c = Counter::new();
+                    c.looks(Some(real), 90, every);
+                    c.looks(Some(wrong), secs, every);
+                    if secs <= 8 {
+                        assert_eq!(c.s.gold, Some(real), "{what}");
+                    }
+                    c.looks(Some(real + 20_000), 120, every);
+                    assert_eq!(c.earned(), 20_000, "{what}");
+                    assert_eq!(c.s.gold, Some(real + 20_000), "{what}");
+                }
+            }
+        }
+        // Coming and going, with a hidden counter in between.
+        let mut c = Counter::new();
+        c.shows(46_460_000, 60);
+        for _ in 0..50 {
+            c.shows(446_460_000, 3).looks(None, 30, 500);
+            c.shows(446_460_000, 1).shows(46_460_000, 1);
+        }
+        assert_eq!((c.earned(), c.s.gold), (0, Some(46_460_000)));
+        // Gold came in while a long one lasted: only that counts.
+        c.shows(446_460_000, 90).shows(46_660_000, 20);
+        assert_eq!((c.earned(), c.s.gold), (200_000, Some(46_660_000)));
+    }
+
+    #[test]
+    fn a_misread_at_the_start_of_a_session_earns_nothing() {
+        for (wrong, longest) in [(30, 300), (3_036, 300), (3_036_000, 50), (330_360_000, 50)] {
+            for secs in [0, 5, 20, longest] {
+                let mut c = Counter::new();
+                c.shows(wrong, secs).shows(30_360_000, 120);
+                assert_eq!(c.earned(), 0, "{wrong} for {secs} s");
+                assert_eq!(c.s.gold, Some(30_360_000), "{wrong} for {secs} s");
+                c.shows(30_370_000, 0);
+                assert_eq!(c.earned(), 10_000, "{wrong} for {secs} s");
+            }
+        }
+        // Nothing is shown before it is sure.
+        let mut c = Counter::new();
+        assert_eq!(c.shows(30, 2).s.gold, None);
+    }
+
+    #[test]
+    fn real_big_changes_of_gold_count() {
+        // A small shop: every sale is a big change.
+        let mut c = Counter::new();
+        c.shows(1_000, 70);
+        for n in 1..=20 {
+            c.shows(1_000 + 500 * n, 12);
+        }
+        assert_eq!(c.earned(), 10_000);
+        // A trade worth many times what it has, then nearly all of it spent, then another.
+        c.shows(90_000, 70);
+        assert_eq!(c.earned(), 89_000);
+        c.shows(12_000, 70).shows(95_000, 70);
+        assert_eq!(c.earned(), 89_000 + 83_000);
+        // Sales faster than a jump settles aren't lost.
+        for n in 1..=30 {
+            c.shows(95_000 + 5_000 * n, 4);
+        }
+        c.shows(245_000, 70);
+        assert_eq!(c.earned(), 89_000 + 83_000 + 150_000);
+        // Sales right after a purchase.
+        let mut c = Counter::new();
+        c.shows(46_460_000, 60).shows(46_160_000, 4);
+        c.shows(46_180_000, 4).shows(46_200_000, 20);
+        assert_eq!((c.earned(), c.s.gold), (40_000, Some(46_200_000)));
+        // Gold that rose while the counter was hidden (looks go on without it).
+        let mut c = Counter::new();
+        c.shows(20_000_000, 60)
+            .looks(None, 600, 1_000)
+            .shows(26_000_000, 15);
+        assert_eq!(c.earned(), 6_000_000);
+        // The bot was paused (no looks at all): what the player earned isn't the bot's.
+        c.now += Duration::from_secs(3600);
+        c.shows(40_000_000, 60).shows(40_010_000, 1);
+        assert_eq!(c.earned(), 6_010_000);
+    }
+
+    #[test]
+    fn a_misread_across_samples_spoils_none_of_them() {
+        let (mut h, mut s) = (History::default(), Settings::default());
+        let mut c = Counter::new();
+        let mut now = 1_800_000_000;
+        let mut play = |c: &mut Counter, gold: u64, secs: u64| {
+            for _ in 0..secs {
+                now += 1;
+                c.shows(gold, 1);
+                c.s.session_secs += 1;
+                h.tick(now, &c.s, true, &mut s);
+            }
+        };
+        // Short of a sample's end, 446M is read for a moment; then for minutes, past the end of
+        // the next one.
+        play(&mut c, 46_460_000, 295);
+        play(&mut c, 446_460_000, 20);
+        play(&mut c, 46_480_000, 200);
+        play(&mut c, 446_480_000, 200);
+        play(&mut c, 46_490_000, 600);
+        assert_eq!(c.earned(), 30_000);
+        let gold: Vec<u64> = h.samples.iter().map(|x| x.gold).collect();
+        assert_eq!(gold.iter().sum::<u64>(), 30_000, "{gold:?}");
+    }
+
+    fn sample(t: u64, gold: u64) -> stats::Sample {
+        stats::Sample {
+            t,
+            secs: 300,
+            gold,
+            customers: 3,
+            ..Default::default()
+        }
+    }
+
+    /// `h` written out and loaded again.
+    fn reload(h: &History, name: &str) -> History {
+        let path = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
+        std::fs::write(&path, serde_json::to_string(h).unwrap()).unwrap();
+        let h = History::load_from(path.clone());
+        let _ = std::fs::remove_file(&path);
+        h
+    }
+
+    #[test]
+    fn misread_gold_in_an_old_history_is_left_out() {
+        let start = 1_797_000_000;
+        let mut h = History::default();
+        for i in 1..=400 {
+            h.samples.push(sample(start + i * 300, 10_000 * (i % 4)));
+        }
+        let clean = h.rate(Metric::Gold, start, start + 400 * 300).unwrap();
+        for (i, gold) in [
+            (50, 30_359_970),
+            (90, 31_429_969),
+            (150, 400_030_000),
+            (300, 400_030_000),
         ] {
-            s.see_gold(Some(g));
+            h.samples[i].gold = gold;
         }
-        s.see_gold(None);
-        assert_eq!(s.gold_earned, 50_000);
-        assert_eq!(s.gold, Some(30_090_000));
-        // A real big change shows twice in a row and is then believed, and counted once.
-        s.see_gold(Some(40_000_000));
-        s.see_gold(Some(40_000_000));
-        s.see_gold(Some(40_010_000));
-        assert_eq!(s.gold_earned, 50_000 + 9_910_000 + 10_000);
-        let mut s = BotStats::default();
-        for g in [10_000, 12_000, 12_000, 12_000] {
-            s.see_gold(Some(g));
+        // A real big sale, and a trade the market is known to have paid.
+        h.samples[200].gold = 25_000_000;
+        (h.samples[210].gold, h.samples[210].market_gold) = (150_000_000, 149_990_000);
+        // Auto's verdicts: one spoiled by sample 150, one before any misread, one kept.
+        let change = |i: u64, gain, outcome| stats::Change {
+            t: start + i * 300,
+            knob: Knob::RequestPay,
+            from: 150,
+            to: 175,
+            outcome,
+            gain,
+            p: Some(0.195),
+            note: "not clearly better".into(),
+        };
+        h.changes = vec![
+            change(20, Some(-1.0), Outcome::Reverted),
+            change(140, Some(3638.4), Outcome::Reverted),
+            change(152, Some(0.2), Outcome::Reverted),
+            change(290, Some(0.1), Outcome::Kept),
+        ];
+        // As an older version saved it.
+        let mut old = serde_json::to_value(&h).unwrap();
+        for s in old["samples"].as_array_mut().unwrap() {
+            s.as_object_mut().unwrap().remove("gold_misread");
         }
-        assert_eq!(s.gold_earned, 2_000);
+        let h = reload(&serde_json::from_value(old).unwrap(), "history-repair.json");
+        let marked: Vec<usize> = (0..400).filter(|&i| h.samples[i].gold_misread).collect();
+        assert_eq!(marked, [50, 90, 150, 300]);
+        let end = start + 400 * 300;
+        let gold = h.rate(Metric::Gold, start, end).unwrap();
+        let want = clean + 175_000_000.0 / (396.0 / 12.0);
+        assert!((gold - want).abs() < want * 0.01, "{gold} vs {want}");
+        let points = h.series(Metric::Gold, start, end, 300);
+        assert_eq!(points.len(), 396);
+        // The rest of those samples stands.
+        assert_eq!(h.rate(Metric::Customers, start, end), Some(36.0));
+        assert_eq!(h.played_secs(start, end), 400 * 300);
+        // The nonsense verdict is gone; the others aren't touched.
+        assert_eq!(h.changes[1].outcome, Outcome::Stopped);
+        assert_eq!((h.changes[1].gain, h.changes[1].p), (None, None));
+        assert!(!h.changes[1].result().contains('%'));
+        assert_eq!(h.changes[0].gain, Some(-1.0));
+        assert_eq!(h.changes[2].outcome, Outcome::Reverted);
+        assert_eq!(h.changes[3].outcome, Outcome::Kept);
+        // Loading it again changes nothing.
+        let again = reload(&h, "history-repair-2.json");
+        assert_eq!((&again.samples, &again.changes), (&h.samples, &h.changes));
+    }
+
+    #[test]
+    fn a_small_or_new_history_keeps_all_its_gold() {
+        let start = 1_797_000_000;
+        let histories: [&[u64]; 4] = [
+            // Just started: a big trade in the first minutes.
+            &[0, 0, 150_000_000],
+            // A new shop, taking off.
+            &[0, 12, 150, 90, 4_000, 250_000, 1_300_000],
+            &[2_000_000],
+            &[0, 0, 0, 0, 0, 0, 9_999_999],
+        ];
+        for (n, golds) in histories.iter().enumerate() {
+            let mut h = History::default();
+            for (i, &g) in golds.iter().enumerate() {
+                h.samples.push(sample(start + i as u64 * 300, g));
+            }
+            let h = reload(&h, &format!("history-small-{n}.json"));
+            assert!(h.samples.iter().all(|s| !s.gold_misread), "{golds:?}");
+        }
+        // Long and quiet, then the sale of a lifetime.
+        let mut h = History::default();
+        for i in 1..=300 {
+            h.samples.push(sample(start + i * 300, 0));
+        }
+        h.samples[299].gold = 90_000_000;
+        let h = reload(&h, "history-quiet.json");
+        assert!(h.samples.iter().all(|s| !s.gold_misread));
     }
 
     /// A stand-in shop: `gold_per_hour` by the settings, give or take 15% every 10 s.
@@ -919,6 +1178,11 @@ mod stats {
         assert_eq!(h.samples.len(), 3, "{:?}", h.samples);
         assert!(h.samples.iter().all(|x| x.secs == SAMPLE_SECS));
         assert_eq!(h.played_secs(0, shop.now), 900);
+        // The PC slept for a night: not played either.
+        shop.now += 8 * 3600;
+        shop.stats.session_secs += 8 * 3600;
+        shop.play(&mut h, &mut s, 300, by_surcharge);
+        assert!(h.samples.iter().all(|x| x.secs <= SAMPLE_SECS + 10));
     }
 
     #[test]

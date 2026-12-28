@@ -26,6 +26,16 @@ const KEEP_SAMPLES: usize = 20_000;
 const KEEP_CHANGES: usize = 500;
 /// Seconds of a session before a test measures anything (the game opening, first screens).
 pub const WARM_UP_SECS: u64 = 120;
+/// Ticks further apart than this weren't play in between (the PC slept).
+const TICK_GAP_MAX: u64 = 60;
+/// Saved gold is only ever taken for a misread digit from here up, when it is this many times
+/// what the shop earns in the same time, over at least this many other samples (about 8 h).
+const MISREAD_FROM: u64 = 100_000_000;
+const MISREAD_TIMES: f64 = 1_000.0;
+const MISREAD_SAMPLES: usize = 100;
+/// A test's verdict is checked for misread gold over its first seconds of play (two rounds at
+/// the usual `auto_every_mins`).
+const VERDICT_SECS: u64 = 2 * 3600;
 /// Shortest block of a test, in seconds (a block is `auto_every_mins` / [`BLOCKS`]).
 const MIN_BLOCK_SECS: u64 = 180;
 /// Which value each block of a test plays: as many of each, in a balanced order.
@@ -221,6 +231,9 @@ pub struct Sample {
     pub requests: u32,
     /// Auto was on.
     pub auto: bool,
+    /// `gold` is a misread of the counter (see [`History::repair`]): this sample's gold and
+    /// time are left out of gold rates; the rest of it stands.
+    pub gold_misread: bool,
 }
 
 impl Sample {
@@ -244,6 +257,7 @@ impl Sample {
             market_gold: b.market_gold.saturating_sub(a.market_gold),
             requests: d(a.requests_filled, b.requests_filled),
             auto: false,
+            gold_misread: false,
         }
     }
 }
@@ -266,6 +280,11 @@ impl Metric {
             Metric::Crafts => s.crafts.into(),
             Metric::MarketGold => s.market_gold as f64,
         }
+    }
+
+    /// Does `s` say anything about it?
+    fn known(self, s: &Sample) -> bool {
+        self != Metric::Gold || !s.gold_misread
     }
 }
 
@@ -452,8 +471,66 @@ impl History {
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default();
+        h.repair();
         h.path = Some(path);
         h
+    }
+
+    /// Older versions counted misreads of the gold counter as gold earned. Mark the samples they
+    /// spoiled, and drop the test results that came from them. Only what can't be real:
+    /// a cut-off counter ("30.36M" read as 30, then right again) leaves its own trace, and a
+    /// digit too many ("46M" read as "446M") earns more in minutes than the shop does in days.
+    /// (Safe on every load: what is marked stays so, and nothing else changes.)
+    fn repair(&mut self) {
+        // Gold the market is known to have paid is real.
+        let unexplained = |s: &Sample| s.gold.saturating_sub(s.market_gold);
+        let (mut n, mut gold, mut secs) = (0, 0, 0);
+        for s in &self.samples {
+            if !s.gold_misread && !cut_off(s.gold) && unexplained(s) < MISREAD_FROM {
+                (n, gold, secs) = (n + 1, gold + unexplained(s), secs + s.secs);
+            }
+        }
+        let per_sec = gold as f64 / secs.max(1) as f64;
+        let too_much = |gold: u64, secs: u64| {
+            n >= MISREAD_SAMPLES
+                && gold >= MISREAD_FROM
+                && gold as f64 > MISREAD_TIMES * per_sec * secs.max(SAMPLE_SECS) as f64
+        };
+        for s in &mut self.samples {
+            s.gold_misread |= cut_off(s.gold) || too_much(unexplained(s), s.secs);
+        }
+        if let Some(t) = &mut self.test
+            && t.blocks
+                .iter()
+                .any(|b| cut_off(b.gold) || too_much(b.gold, b.secs))
+        {
+            // Play this round again.
+            t.blocks.clear();
+        }
+        for i in 0..self.changes.len() {
+            let c = &self.changes[i];
+            // Way off, as only gold that wasn't there makes it. (Two won rounds can't come from
+            // one misread, and what was kept is tested again anyway.)
+            let way_off = c
+                .gain
+                .map_or(c.p.is_some(), |g| !(-0.9..=10.0).contains(&g));
+            if c.outcome != Outcome::Reverted || !way_off {
+                continue;
+            }
+            let end = self.changes.get(i + 1).map_or(u64::MAX, |next| next.t);
+            let spoiled = self.samples.iter().any(|s| {
+                s.gold_misread
+                    && s.t > c.t
+                    && s.t.saturating_sub(s.secs) < end
+                    && self.played_secs(c.t, s.t) <= VERDICT_SECS
+            });
+            if spoiled {
+                let c = &mut self.changes[i];
+                c.outcome = Outcome::Stopped;
+                (c.gain, c.p) = (None, None);
+                c.note = "the gold was misread during it".into();
+            }
+        }
     }
 
     /// Write it out (best effort: stats never stop the bot). Written whole and then moved into
@@ -533,7 +610,7 @@ impl History {
         let secs = stats.session_secs;
         match self.clock {
             Some((last, was)) if secs >= last => {
-                if was && playing {
+                if was && playing && secs - last <= TICK_GAP_MAX {
                     self.played += secs - last;
                 }
             }
@@ -550,7 +627,7 @@ impl History {
 
     /// Close the current sample once it covers [`SAMPLE_SECS`] (or, with `flush`, 30 s).
     fn sample(&mut self, now: u64, stats: &BotStats, auto: bool, flush: bool) -> bool {
-        let Some(mark) = &self.mark else {
+        let Some(mark) = &mut self.mark else {
             self.mark = Some(stats.clone());
             return false;
         };
@@ -559,9 +636,21 @@ impl History {
             self.mark = Some(stats.clone());
             return false;
         }
+        // Gold taken back (a misread, see [`BotStats::see_gold`]) that earlier samples counted.
+        let mut back = mark.gold_earned.saturating_sub(stats.gold_earned);
+        let fixed = back > 0;
+        mark.gold_earned -= back;
+        for s in self.samples.iter_mut().rev() {
+            if back == 0 {
+                break;
+            }
+            let less = back.min(s.gold);
+            s.gold -= less;
+            back -= less;
+        }
         let mut s = Sample::between(mark, stats);
         if s.secs < SAMPLE_SECS && !(flush && s.secs >= 30) {
-            return false;
+            return fixed;
         }
         s.t = now;
         s.auto = auto;
@@ -634,6 +723,10 @@ impl History {
                 t.running = None;
             } else {
                 let secs = stats.session_secs - r.start;
+                if let Some(from) = &mut r.from {
+                    // (Gold taken back was counted before it.)
+                    from.gold_earned = from.gold_earned.min(stats.gold_earned);
+                }
                 if r.from.is_none() && secs >= block_secs / 3 {
                     // Energy and stock carried over from the last block are used up by now.
                     r.from = Some(stats.clone());
@@ -837,6 +930,7 @@ impl History {
     pub fn rate(&self, m: Metric, from: u64, to: u64) -> Option<f64> {
         let (sum, secs) = self
             .within(from, to)
+            .filter(|s| m.known(s))
             .fold((0.0, 0u64), |(v, t), s| (v + m.of(s), t + s.secs));
         (secs > 0).then_some(sum * 3600.0 / secs as f64)
     }
@@ -846,7 +940,7 @@ impl History {
     pub fn series(&self, m: Metric, from: u64, to: u64, bucket: u64) -> Vec<(u64, f64)> {
         let bucket = bucket.max(1);
         let mut out: Vec<(u64, f64, u64)> = Vec::new();
-        for s in self.within(from, to) {
+        for s in self.within(from, to).filter(|s| m.known(s)) {
             let mid = s.t.saturating_sub(s.secs / 2).max(from);
             let start = from + (mid - from) / bucket * bucket;
             match out.last_mut() {
@@ -875,6 +969,13 @@ pub fn budget_limit_pct(s: &Settings) -> f64 {
         .filter(|&w| w > 0.0)
         .map(|w| 100.0 * (-min / f64::from(w)).exp())
         .fold(0.0, f64::max)
+}
+
+/// Is `gold` what the counter jumps by when "30.36M" reads as 30, then right again (30,359,970)?
+/// In millions it moves by 10,000, so what is missing to the next such step is the 30.
+fn cut_off(gold: u64) -> bool {
+    let missing = (10_000 - gold % 10_000) % 10_000;
+    gold >= 1_000_000 && missing > 0 && (gold / 1_000_000).abs_diff(missing) <= 1
 }
 
 fn mean(v: &[f64]) -> f64 {
