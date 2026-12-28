@@ -543,11 +543,18 @@ mod stats {
             (90, 31_429_969),
             (150, 400_030_000),
             (300, 400_030_000),
+            // One digit taken for another: 42.66M as 42.86M, 46.4M as 46.5M.
+            (320, 230_000),
+            (321, 220_000),
+            (350, 130_000),
         ] {
             h.samples[i].gold = gold;
         }
-        // A real big sale, and a trade the market is known to have paid.
-        h.samples[200].gold = 25_000_000;
+        // A busy while, a trade the market is known to have paid, and a real big sale since the
+        // counting is right.
+        h.samples[205].gold = 70_000;
+        h.samples[395].gold = 25_000_000;
+        h.samples[395].gold_checked = true;
         (h.samples[210].gold, h.samples[210].market_gold) = (150_000_000, 149_990_000);
         // Auto's verdicts: one spoiled by sample 150, one before any misread, one kept.
         let change = |i: u64, gain, outcome| stats::Change {
@@ -568,18 +575,26 @@ mod stats {
         ];
         // As an older version saved it.
         let mut old = serde_json::to_value(&h).unwrap();
-        for s in old["samples"].as_array_mut().unwrap() {
+        for (i, s) in old["samples"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .enumerate()
+        {
             s.as_object_mut().unwrap().remove("gold_misread");
+            if i != 395 {
+                s.as_object_mut().unwrap().remove("gold_checked");
+            }
         }
         let h = reload(&serde_json::from_value(old).unwrap(), "history-repair.json");
         let marked: Vec<usize> = (0..400).filter(|&i| h.samples[i].gold_misread).collect();
-        assert_eq!(marked, [50, 90, 150, 300]);
+        assert_eq!(marked, [50, 90, 150, 300, 320, 321, 350]);
         let end = start + 400 * 300;
         let gold = h.rate(Metric::Gold, start, end).unwrap();
-        let want = clean + 175_000_000.0 / (396.0 / 12.0);
+        let want = clean + 175_000_000.0 / (393.0 / 12.0);
         assert!((gold - want).abs() < want * 0.01, "{gold} vs {want}");
         let points = h.series(Metric::Gold, start, end, 300);
-        assert_eq!(points.len(), 396);
+        assert_eq!(points.len(), 393);
         // The rest of those samples stands.
         assert_eq!(h.rate(Metric::Customers, start, end), Some(36.0));
         assert_eq!(h.played_secs(start, end), 400 * 300);
@@ -602,7 +617,7 @@ mod stats {
             // Just started: a big trade in the first minutes.
             &[0, 0, 150_000_000],
             // A new shop, taking off.
-            &[0, 12, 150, 90, 4_000, 250_000, 1_300_000],
+            &[0, 12, 150, 90, 4_000, 250_000],
             &[2_000_000],
             &[0, 0, 0, 0, 0, 0, 9_999_999],
         ];

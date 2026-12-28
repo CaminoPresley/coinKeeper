@@ -28,11 +28,12 @@ const KEEP_CHANGES: usize = 500;
 pub const WARM_UP_SECS: u64 = 120;
 /// Ticks further apart than this weren't play in between (the PC slept).
 const TICK_GAP_MAX: u64 = 60;
-/// Saved gold is only ever taken for a misread digit from here up, when it is this many times
-/// what the shop earns in the same time, over at least this many other samples (about 8 h).
-const MISREAD_FROM: u64 = 100_000_000;
-const MISREAD_TIMES: f64 = 1_000.0;
-const MISREAD_SAMPLES: usize = 100;
+/// A sample saved by an older version is a misread digit's when its gold is this many times what
+/// the shop usually earned around then (over this many samples each side), and at least this
+/// much more: the digit before "46.46M"'s last is 100,000.
+const MISREAD_TIMES: u64 = 4;
+const MISREAD_AROUND: usize = 6;
+const MISREAD_FROM: u64 = 70_000;
 /// A test's verdict is checked for misread gold over its first seconds of play (two rounds at
 /// the usual `auto_every_mins`).
 const VERDICT_SECS: u64 = 2 * 3600;
@@ -234,6 +235,9 @@ pub struct Sample {
     /// `gold` is a misread of the counter (see [`History::repair`]): this sample's gold and
     /// time are left out of gold rates; the rest of it stands.
     pub gold_misread: bool,
+    /// Counted by [`BotStats::see_gold`] as it is since v0.5.3, which misreads don't get past:
+    /// never taken for one afterwards, however much it is.
+    pub gold_checked: bool,
 }
 
 impl Sample {
@@ -258,6 +262,7 @@ impl Sample {
             requests: d(a.requests_filled, b.requests_filled),
             auto: false,
             gold_misread: false,
+            gold_checked: true,
         }
     }
 }
@@ -476,36 +481,51 @@ impl History {
         h
     }
 
-    /// Older versions counted misreads of the gold counter as gold earned. Mark the samples they
-    /// spoiled, and drop the test results that came from them. Only what can't be real:
-    /// a cut-off counter ("30.36M" read as 30, then right again) leaves its own trace, and a
-    /// digit too many ("46M" read as "446M") earns more in minutes than the shop does in days.
-    /// (Safe on every load: what is marked stays so, and nothing else changes.)
+    /// Versions before v0.5.3 counted misreads of the gold counter as gold earned: a cut-off one
+    /// ("30.36M" read as 30, then right again), a digit too many ("46M" as "446M"), or one digit
+    /// taken for another ("42.66M" as "42.86M", 200,000 too much). Mark the samples they spoiled,
+    /// and drop the test results that came from them. (Live, a night the
+    /// counter went from 42.66M to 46.46M, 280,000 an hour: 405M was saved for it; without the
+    /// marked samples it comes to 287,000 an hour.)
+    /// Safe on every load: samples this version counted are never marked.
     fn repair(&mut self) {
         // Gold the market is known to have paid is real.
-        let unexplained = |s: &Sample| s.gold.saturating_sub(s.market_gold);
-        let (mut n, mut gold, mut secs) = (0, 0, 0);
-        for s in &self.samples {
-            if !s.gold_misread && !cut_off(s.gold) && unexplained(s) < MISREAD_FROM {
-                (n, gold, secs) = (n + 1, gold + unexplained(s), secs + s.secs);
+        let own = |s: &Sample| s.gold.saturating_sub(s.market_gold);
+        let old: Vec<usize> = (0..self.samples.len())
+            .filter(|&i| !self.samples[i].gold_checked)
+            .collect();
+        let earning: Vec<usize> = (old.iter().copied())
+            .filter(|&i| own(&self.samples[i]) > 0)
+            .collect();
+        let mut misread: Vec<usize> = (old.iter().copied())
+            .filter(|&i| cut_off(self.samples[i].gold))
+            .collect();
+        for (n, &i) in earning.iter().enumerate() {
+            let around = n.saturating_sub(MISREAD_AROUND)..=n + MISREAD_AROUND;
+            let mut usual: Vec<u64> = (around.filter(|&m| m != n))
+                .filter_map(|m| earning.get(m))
+                .map(|&j| own(&self.samples[j]))
+                .collect();
+            if usual.len() < MISREAD_AROUND {
+                continue;
+            }
+            usual.sort_unstable();
+            let usual = usual[usual.len() / 2];
+            let gold = own(&self.samples[i]);
+            if gold >= usual * MISREAD_TIMES && gold >= usual + MISREAD_FROM {
+                misread.push(i);
             }
         }
-        let per_sec = gold as f64 / secs.max(1) as f64;
-        let too_much = |gold: u64, secs: u64| {
-            n >= MISREAD_SAMPLES
-                && gold >= MISREAD_FROM
-                && gold as f64 > MISREAD_TIMES * per_sec * secs.max(SAMPLE_SECS) as f64
-        };
-        for s in &mut self.samples {
-            s.gold_misread |= cut_off(s.gold) || too_much(unexplained(s), s.secs);
-        }
-        if let Some(t) = &mut self.test
-            && t.blocks
-                .iter()
-                .any(|b| cut_off(b.gold) || too_much(b.gold, b.secs))
-        {
-            // Play this round again.
-            t.blocks.clear();
+        let testing = self.changes.last().map_or(0, |c| c.t);
+        for i in misread {
+            let s = &mut self.samples[i];
+            if !s.gold_misread && s.t > testing {
+                // Play the round it was in again.
+                if let Some(t) = &mut self.test {
+                    t.blocks.clear();
+                }
+            }
+            s.gold_misread = true;
         }
         for i in 0..self.changes.len() {
             let c = &self.changes[i];
