@@ -3274,6 +3274,139 @@ mod bot {
         }
     }
 
+    /// No screenshot's counters read as a number that isn't on them, at any HUD size: gold is
+    /// between 29.61M and 37.28M in all of them, and gems between 347 and 580. The large HUD's
+    /// 30.46M read as 30 at the usual size (the coin matched inside the big one, and the area
+    /// ended before ".46M": live, 30 million "earned" as the bot started), and a small 29.86M
+    /// as 2986M (its decimal point too faint to read).
+    #[test]
+    fn a_counter_reads_what_it_shows_or_nothing() {
+        let read = std::sync::atomic::AtomicUsize::new(0);
+        each_screen(|name, hud| {
+            let r = read_hud(name, hud);
+            if let Some(g) = r.gold {
+                assert!(
+                    (29_610_000..=37_280_000).contains(&g),
+                    "{name} at HUD {hud}: {g}"
+                );
+                read.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            if let Some(g) = r.gems {
+                assert!((347..=580).contains(&g), "{name} at HUD {hud}: {g}");
+            }
+        });
+        // (Most of the screens show it.)
+        assert!(read.into_inner() >= 60);
+
+        // At some window sizes the "7" of 347 matched a "1" best.
+        let img = fixture("inventory_1600x900");
+        for h in [690, 770, 800, 850, 970] {
+            let r = Library::get().read(&Canvas::new(img.resize(h * 16 / 9, h)));
+            assert!(matches!(r.gems, None | Some(347)), "{h}: {:?}", r.gems);
+            assert!(
+                matches!(r.gold, None | Some(29_860_000)),
+                "{h}: {:?}",
+                r.gold
+            );
+        }
+        for (s, v) in [
+            ("347", Some(347)),
+            ("5,697", Some(5_697)),
+            ("46.6M", Some(46_600_000)),
+            ("46,59M", Some(46_590_000)),
+            ("2986M", None),
+            ("46.59.M", None),
+            (".46.59M", None),
+            ("46.", None),
+            ("6,59", None),
+            ("46?59M", None),
+            ("M", None),
+            ("", None),
+        ] {
+            assert_eq!(vision::parse_counter(s), v, "{s:?}");
+        }
+    }
+
+    /// The gold counter of a screenshot at the large HUD, 31.21M: the picture, the coin and
+    /// the area its number is read in.
+    fn gold_counter() -> (Image, Rect, Rect) {
+        (
+            fixture("after_sale_big_hud_960x540"),
+            Rect::new(640, 12, 34, 34),
+            Rect::new(673, 15, 76, 24),
+        )
+    }
+
+    /// One of the sparkles a sale's coins throw off, as the game draws them: light added to
+    /// what is behind it, a star of four thin arms (`arm` px), white in its middle and yellow
+    /// around it.
+    fn sparkle(img: &mut Image, (cx, cy): (i32, i32), arm: i32) {
+        for dy in -arm..=arm {
+            for dx in -arm..=arm {
+                let (x, y) = (cx + dx, cy + dy);
+                if x < 0 || y < 0 || x >= img.w as i32 || y >= img.h as i32 {
+                    continue;
+                }
+                let (near, far) = (dx.abs().min(dy.abs()), dx.abs().max(dy.abs()));
+                let light = 1.6 * (1.0 - far as f32 / arm as f32) / (1 + near * near * 2) as f32;
+                let p = &mut img.px[(y as u32 * img.w + x as u32) as usize];
+                for (c, full) in p.iter_mut().zip([255.0, 215.0, 130.0]) {
+                    *c = (*c as f32 + light * full).min(255.0) as u8;
+                }
+            }
+        }
+    }
+
+    /// Live: 400,000,000 gold too much, twice, with 4x.xxM on the counter: a sparkle in front of
+    /// the number read as another "4". However the sparkles fall, the number is right or none.
+    #[test]
+    fn sparkles_on_the_gold_counter_never_change_its_number() {
+        let (img, coin, area) = gold_counter();
+        let lib = Library::get();
+        assert_eq!(lib.counter_text(&img, coin, area), Some(31_210_000));
+        let mut rng = coinkeeper::bot::Rng::new(7);
+        let (mut right, mut none) = (0, 0);
+        for i in 0..20_000 {
+            let mut lit = img.clone();
+            for _ in 0..1 + rng.below(5) {
+                let at = (650 + rng.below(100) as i32, 8 + rng.below(40) as i32);
+                sparkle(&mut lit, at, 3 + rng.below(9) as i32);
+            }
+            match lib.counter_text(&lit, coin, area) {
+                Some(31_210_000) => right += 1,
+                None => none += 1,
+                Some(g) => panic!("burst {i} reads as {g}"),
+            }
+        }
+        // (Those clear of the number leave it readable.)
+        assert!(right > 1_000 && none > 1_000, "{right} right, {none} none");
+    }
+
+    #[test]
+    fn a_gold_number_cut_off_or_faded_is_right_or_none() {
+        let (img, coin, area) = gold_counter();
+        let lib = Library::get();
+        let want = Some(31_210_000);
+        // Its digits stand at 685 to 731. The area ending (or starting) anywhere in them.
+        for x in 680..735 {
+            let left = Rect::new(area.x, area.y, x - area.x, area.h);
+            let right = Rect::new(x, area.y, area.x + area.w - x, area.h);
+            for cut in [left, right] {
+                let r = lib.counter_text(&img, coin, cut);
+                assert!(r.is_none() || r == want, "{cut:?}: {r:?}");
+            }
+        }
+        // The HUD fading out behind a dialog.
+        for pct in 0..=100u32 {
+            let mut dim = img.clone();
+            for c in dim.px.iter_mut().flatten() {
+                *c = (*c as u32 * pct / 100) as u8;
+            }
+            let r = lib.counter_text(&dim, coin, area);
+            assert!(r.is_none() || r == want, "at {pct}%: {r:?}");
+        }
+    }
+
     fn solid(w: u32, h: u32, rgb: [u8; 3]) -> Frame {
         Frame {
             width: w,
