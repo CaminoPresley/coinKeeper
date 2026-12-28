@@ -1143,7 +1143,9 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
         purchase_closes.waiting = false;
         let circling = circles.going(seen_at, &settings, brain.routine_clicks());
         let stuck_now = stuck.frozen(&thumb, seen_at) || brain.wants_restart(seen_at);
-        let idling = idle.due(seen_at, &settings, last.as_ref().map(|(_, r)| r));
+        // (A sale, craft or purchase just clicked is seen through first.)
+        let settling = pending.as_ref().is_some_and(|p| counts(p.intent)) || brain.awaits_outcome();
+        let idling = idle.due(seen_at, &settings, last.as_ref().map(|(_, r)| r), settling);
         // Nothing done for that long: restart whatever the hold after fruitless restarts says
         // (so at least every `IDLE_RESTART_AFTER` while nothing gets done). It still counts as
         // a fruitless restart for the other reasons to restart.
@@ -1766,7 +1768,10 @@ pub struct NoProgress {
     looked: Option<Instant>,
 }
 
-pub const IDLE_RESTART_AFTER: Duration = Duration::from_secs(10 * 60);
+pub const IDLE_RESTART_AFTER: Duration = Duration::from_secs(2 * 60);
+/// ...and up to this much longer while a click meant to get something done is still being seen
+/// through (a purchase sent in the last second): longer than that ever takes ([`OUTCOME_WAIT`]).
+pub const IDLE_SETTLE: Duration = Duration::from_secs(10);
 /// Looks at the game this far apart mean the bot wasn't running in between.
 pub const IDLE_LOOK_GAP: Duration = Duration::from_secs(60);
 
@@ -1789,8 +1794,15 @@ impl NoProgress {
     }
 
     /// The bot looks at the game at `now`, last having read `last` (if anything): nothing done
-    /// for long enough to restart?
-    pub fn due(&mut self, now: Instant, settings: &Settings, last: Option<&Reading>) -> bool {
+    /// for long enough to restart? `settling`: a click that may get something done is still being
+    /// seen through (see [`IDLE_SETTLE`]).
+    pub fn due(
+        &mut self,
+        now: Instant,
+        settings: &Settings,
+        last: Option<&Reading>,
+        settling: bool,
+    ) -> bool {
         let away = self
             .looked
             .is_some_and(|t| now.saturating_duration_since(t) >= IDLE_LOOK_GAP);
@@ -1798,8 +1810,13 @@ impl NoProgress {
         if away || last.is_some_and(Reading::needs_setting) {
             self.since = now;
         }
-        settings.stuck_restart_secs > 0
-            && now.saturating_duration_since(self.since) >= IDLE_RESTART_AFTER
+        let after = IDLE_RESTART_AFTER
+            + if settling {
+                IDLE_SETTLE
+            } else {
+                Duration::ZERO
+            };
+        settings.stuck_restart_secs > 0 && now.saturating_duration_since(self.since) >= after
     }
 }
 
@@ -1895,7 +1912,9 @@ impl PurchaseCloses {
     }
 }
 
-/// A click the game reacted to that got something done (counted on the dashboard).
+/// A click the game reacted to that got something done (counted on the dashboard). Not a market
+/// buy: the game reacts to one it turns down too (inventory full), so it counts once it shows
+/// ([`Brain::take_bought`]).
 fn counts(intent: Intent) -> bool {
     matches!(
         intent,
@@ -1917,7 +1936,6 @@ fn counts(intent: Intent) -> bool {
             | Intent::Expand
             | Intent::BuySlot
             | Intent::FillRequest
-            | Intent::MarketBuy
             | Intent::Relist
     )
 }
@@ -4405,6 +4423,11 @@ impl Brain {
     /// bot loop doesn't count them towards a restart for getting nothing done. Taken once.
     pub fn take_excused(&mut self) -> u32 {
         std::mem::take(&mut self.excused)
+    }
+
+    /// A click meant to get something done was sent, and whether it did hasn't shown yet.
+    pub fn awaits_outcome(&self) -> bool {
+        self.attempt.is_some() || self.trade_buy.is_some_and(|b| b.sent.is_some())
     }
 
     /// Clicks of the paced round of checks still under way, as [`Brain::take_excused`] will

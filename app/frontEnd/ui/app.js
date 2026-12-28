@@ -502,7 +502,7 @@ function buildAdvanced() {
         row('Give the game this long to open', 'After launching Shop Titans, wait this long for its window before giving up.', number('launch_timeout_secs', 15, 900, { suffix: 's' })),
         row(
           'Restart the game if stuck for',
-          "If the screen doesn't change for this long, restart Shop Titans. It's also restarted when nothing gets done (no sale, craft, collect...) for 10 minutes, however much the bot clicks. 0 = never.",
+          "If the screen doesn't change for this long, restart Shop Titans. It's also restarted whenever nothing gets done (no sale, craft, collect...) for 2 minutes, however much the bot clicks. 0 = never, for both.",
           number('stuck_restart_secs', 0, 3600, { suffix: 's' }),
         ),
       ),
