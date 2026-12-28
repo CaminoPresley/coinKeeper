@@ -702,6 +702,8 @@ pub struct BotStats {
     pub gems: Option<u64>,
     /// Gold that came in this session, as the gold counter shows it (see [`BotStats::see_gold`]).
     pub gold_earned: u64,
+    /// Gold taken back out of it so far: it had counted a misread of the counter.
+    pub gold_taken_back: u64,
     pub gold_watch: GoldWatch,
     /// Capture -> decision time of the last frame, and frames handled per second.
     pub frame_ms: f32,
@@ -725,7 +727,7 @@ pub struct GoldWatch {
     known: Duration,
     looked: Option<Instant>,
     /// The session's gold spent and market gold as of the last look, and what of them the
-    /// counter hasn't shown yet (until when it may).
+    /// counter hasn't shown yet.
     seen: (u64, u64),
     spent: Known,
     market: Known,
@@ -740,19 +742,25 @@ pub struct GoldWatch {
     dip: u64,
 }
 
-/// An amount of gold that counts for something for a while.
+/// An amount of gold that counts for something for a while (of the counter showing).
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 struct Known {
     gold: u64,
-    until: Option<Instant>,
+    left: Duration,
 }
 
 impl Known {
-    fn add(&mut self, gold: u64, now: Instant, lasts: Duration) {
+    fn add(&mut self, gold: u64, lasts: Duration) {
         if gold > 0 {
             self.gold = self.gold.saturating_add(gold);
-            self.until = Some(now + lasts);
+            self.left = lasts;
         }
+    }
+
+    /// The counter showed for `time` more. True once the time is up.
+    fn over(&mut self, time: Duration) -> bool {
+        self.left = self.left.saturating_sub(time);
+        self.gold > 0 && self.left.is_zero()
     }
 
     /// Up to `most` of it, used up.
@@ -812,8 +820,7 @@ const GOLD_WILD_WAIT: Duration = Duration::from_secs(60);
 const GOLD_LOOK_MAX: Duration = Duration::from_secs(5);
 /// No look at all for this long: the game was closed or the PC slept (see [`BotStats::away`]).
 const GOLD_AWAY: Duration = Duration::from_secs(90);
-/// The counter shows gold spent or collected within this long of the bot reporting it (it may
-/// be hidden meanwhile), and the bot reports it within this long of the counter showing it.
+/// The counter shows gold spent or collected within this long of the bot reporting it, and the bot reports it within this long of the counter showing it.
 const GOLD_KNOWN_FOR: Duration = Duration::from_secs(120);
 const GOLD_REPORT_WAIT: Duration = Duration::from_secs(30);
 
@@ -840,12 +847,12 @@ impl BotStats {
     /// A misread of an unchanged picture repeats, so only small changes count at once: a jump
     /// must last a while with no reading of the old level in between. A drop nothing explains is
     /// the end of a misread if gold jumped up by as much before, else gold spent (which isn't
-    /// earned less). A rise nothing explains is the end of a misread if gold dropped before,
-    /// else gold earned; but not one that doubles a million or more: a digit too many does that,
+    /// earned less). A rise nothing explains must last longer still. It is the end of a misread if
+    /// gold dropped before, else gold earned; but not one that doubles a million or more: a digit too many does that,
     /// sales don't.
     ///
     /// A session's first level may be a misread itself, so a jump away from it only counts once
-    /// that level has been seen for as long as the jump must last.
+    /// that level has been seen for as long as the jump must last, but for what the market paid.
     pub fn see_gold(&mut self, gold: Option<u64>, now: Instant) {
         use GoldChange::{Small, Wild};
         let looked = self.gold_watch.looked;
@@ -856,24 +863,33 @@ impl BotStats {
         let reported = self.gold_reported();
         let w = &mut self.gold_watch;
         w.looked = Some(now);
-        for known in [&mut w.spent, &mut w.market, &mut w.dropped] {
-            if known.until.is_some_and(|t| now > t) {
-                *known = Known::default();
-            }
-        }
         let spent = reported.0.saturating_sub(w.seen.0);
         let market = reported.1.saturating_sub(w.seen.1);
         w.seen = reported;
         // Spent: a drop seen just before was it, or it is still to show.
         let shown = w.dropped.take(spent);
         self.gold_earned += shown - take(&mut w.dip, shown);
-        w.spent.add(spent - shown, now, GOLD_KNOWN_FOR);
-        w.market.add(market, now, GOLD_KNOWN_FOR);
+        w.spent.add(spent - shown, GOLD_KNOWN_FOR);
+        w.market.add(market, GOLD_KNOWN_FOR);
 
         let Some(g) = gold else {
             return;
         };
         let since = since.min(GOLD_LOOK_MAX);
+        if w.dropped.over(since) {
+            w.dropped = Known::default();
+        }
+        let over = [w.spent.over(since), w.market.over(since)];
+        if over.contains(&true) {
+            // Paid out and spent again before the counter was seen to change: earned all the same.
+            let both = w.spent.take(w.market.gold);
+            self.gold_earned += w.market.take(both);
+            for (known, over) in [&mut w.spent, &mut w.market].into_iter().zip(over) {
+                if over {
+                    *known = Known::default();
+                }
+            }
+        }
         let level = *w.level.get_or_insert(g);
         let change = GoldChange::between(level, g);
         if change == Small {
@@ -886,7 +902,7 @@ impl BotStats {
             } else {
                 let drop = level - g;
                 let drop = drop - w.spent.take(drop);
-                w.dropped.add(drop, now, GOLD_REPORT_WAIT);
+                w.dropped.add(drop, GOLD_REPORT_WAIT);
                 w.dip += drop - take(&mut self.gold_earned, drop);
             }
         } else {
@@ -897,7 +913,15 @@ impl BotStats {
             };
             // (Back to where it was before the last jump: no need to wait for that long.)
             let back = w.before.is_some_and(|b| GoldChange::between(b, g) < change);
-            let wait = if back { GOLD_JUMP_WAIT } else { change.wait() };
+            let known = w.market.gold.saturating_add(w.lost);
+            let odd = g.saturating_sub(level).saturating_sub(known);
+            let wait = if back {
+                GOLD_JUMP_WAIT
+            } else if g >= 1_000_000 && GoldChange::between(g - odd, g) != Small {
+                GOLD_WILD_WAIT
+            } else {
+                change.wait()
+            };
             if held < w.known.clamp(GOLD_JUMP_WAIT, wait) {
                 w.jump = Some((g, held));
                 return;
@@ -905,20 +929,24 @@ impl BotStats {
             let sure = w.known >= wait;
             w.known = if sure { w.known + held } else { held };
             (w.level, w.jump, w.before) = (Some(g), None, sure.then_some(level));
-            if !sure {
-                return;
-            }
             // What was spent meanwhile came in as well, or the drop would be bigger.
             let here = g.saturating_add(w.spent.take(u64::MAX));
+            if !sure {
+                self.gold_earned += w.market.take(here.saturating_sub(level));
+                return;
+            }
             if here < level {
                 let drop = level - here;
                 let drop = drop - take(&mut w.ignored, drop);
                 if back {
                     // It fell by less than the misread added: the rest came in meanwhile.
-                    self.gold_earned += std::mem::take(&mut w.ignored);
+                    let came_in = std::mem::take(&mut w.ignored);
+                    self.gold_earned += came_in;
+                    w.counted = w.counted.saturating_add(came_in);
                 }
-                let back = take(&mut w.counted, drop);
-                self.gold_earned = self.gold_earned.saturating_sub(back);
+                let back = take(&mut w.counted, drop).min(self.gold_earned);
+                self.gold_earned -= back;
+                self.gold_taken_back += back;
                 w.lost = w.lost.saturating_add(drop - back);
             } else {
                 let rise = here - level;

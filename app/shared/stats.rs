@@ -510,8 +510,8 @@ impl History {
                 .map(|&j| own(&self.samples[j]))
                 .collect();
             let (from, times) = match usual.len() {
-                0 | 1 => continue,
-                2..MISREAD_AROUND => MISREAD_FEW,
+                0 => continue,
+                1..MISREAD_AROUND => MISREAD_FEW,
                 _ => (MISREAD_FROM, MISREAD_TIMES),
             };
             usual.sort_unstable();
@@ -661,17 +661,31 @@ impl History {
             self.mark = Some(stats.clone());
             return false;
         }
-        // Gold taken back (a misread, see [`BotStats::see_gold`]) that earlier samples counted.
-        let mut back = mark.gold_earned.saturating_sub(stats.gold_earned);
-        let fixed = back > 0;
-        mark.gold_earned -= back;
-        if back >= MISREAD_FROM
-            && let Some(t) = &mut self.test
-        {
-            // Finished blocks may have counted it: play this round again.
-            t.blocks.clear();
-            t.running = None;
+        // A misread's gold was taken back (see [`BotStats::see_gold`]): from the sample that
+        // counted it, if that isn't this one.
+        let own = |s: &Sample| s.gold.saturating_sub(s.market_gold);
+        let back = (stats.gold_taken_back).saturating_sub(mark.gold_taken_back);
+        let mut fixed = back > 0;
+        if fixed {
+            mark.gold_taken_back = stats.gold_taken_back;
+            if let Some(t) = &mut self.test {
+                // Its blocks may have counted it too: play this round again.
+                t.blocks.clear();
+                t.running = None;
+            }
+            let mut here = Sample::between(mark, stats);
+            here.gold = (stats.gold_earned + back).saturating_sub(mark.gold_earned);
+            if own(&here) < back
+                && let Some(s) = self.samples.iter_mut().rev().find(|s| own(s) >= back)
+            {
+                s.gold -= back;
+                mark.gold_earned = mark.gold_earned.saturating_sub(back);
+            }
         }
+        // The counter's last digit going back and forth can take a little more.
+        let mut back = mark.gold_earned.saturating_sub(stats.gold_earned);
+        fixed |= back > 0;
+        mark.gold_earned -= back;
         for s in self.samples.iter_mut().rev() {
             if back == 0 {
                 break;
