@@ -1055,6 +1055,7 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
             stuck = Stuck::new(&settings);
             idle.reset(Instant::now());
             brain.paused();
+            ctl.stats(BotStats::away);
             circles = Circles::new();
             ctl.sleep(Duration::from_millis(250));
             continue;
@@ -1427,7 +1428,7 @@ fn play<G: Game>(game: &mut G, ctl: &Ctl) -> Result<(), BotStatus> {
             s.fps = rate.per_sec();
             s.energy_pct = reading.energy_pct.or(s.energy_pct);
             s.shop_level = reading.shop_level.or(s.shop_level);
-            s.see_gold(reading.gold);
+            s.see_gold(reading.gold, seen_at);
             s.gems = reading.gems.or(s.gems);
             s.needs_player = brain.needs_player(seen_at);
         });
@@ -10788,6 +10789,7 @@ pub mod vision {
         ("text_gold", 489, 114, 13, 18),
         ("text_level", 365, 114, 22, 19),
         ("text_m", 0, 162, 15, 20),
+        ("text_counter", 82, 46, 166, 26),
         ("tutorial_arrow", 36, 0, 66, 62),
         ("tutorial_box", 0, 77, 38, 36),
         ("warn_title", 0, 242, 72, 24),
@@ -11172,6 +11174,7 @@ pub mod vision {
         glyphs: Glyphs,
         /// [`Self::glyphs`] plus the "x" and "k" of a finished trade's amount ("x18k").
         trade_glyphs: Glyphs,
+        counter_font: CounterFont,
     }
 
     /// Bubbles shrink as the camera zooms out; search these sizes (1.0 = fully zoomed in).
@@ -11629,6 +11632,7 @@ pub mod vision {
                 offers_on: Ui::new(&["market_offers_on"], false, Zone::Center, 0.85),
                 buy_title: Ui::new(&["buy_title"], true, Zone::Center, 0.85),
                 glyphs: Glyphs::build(TEXT_STRIPS),
+                counter_font: CounterFont::build(),
                 trade_glyphs: Glyphs::build(
                     &[
                         TEXT_STRIPS,
@@ -11829,8 +11833,8 @@ pub mod vision {
                     let _ = level.set(self.level(c));
                 }));
                 jobs.push(Box::new(|| {
-                    let _ = gold.set(self.counter(c, &self.gold_icon));
-                    let _ = gems.set(self.counter(c, &self.gem_icon));
+                    let (g, m) = self.counters(c);
+                    let _ = (gold.set(g), gems.set(m));
                 }));
             }
             run_parallel(&jobs);
@@ -12798,7 +12802,16 @@ pub mod vision {
             parse_energy(&self.text(c, text))
         }
 
-        /// The number on the counter right of a HUD icon ("29.86M", "5,697", "347").
+        /// The HUD's gold and gems.
+        pub fn counters(&self, c: &Canvas) -> (Option<u64>, Option<u64>) {
+            (
+                self.counter(c, &self.gold_icon),
+                self.counter(c, &self.gem_icon),
+            )
+        }
+
+        /// The number on the counter right of a HUD icon ("29.86M", "5,697", "347"), or nothing
+        /// when it isn't plainly all there: see [`counter_word`] for what may be in its way.
         fn counter(&self, c: &Canvas, icon: &Ui) -> Option<u64> {
             let icon = icon.find(c)?;
             let (iw, ih) = (icon.rect.w, icon.rect.h);
@@ -12808,7 +12821,13 @@ pub mod vision {
                 iw * 9 / 4,
                 ih * 3 / 4,
             );
-            parse_amount(&self.text(c, text))
+            self.counter_text(&c.orig, c.to_orig(icon.rect), c.to_orig(text))
+        }
+
+        /// [`Library::counter`]'s number in `area` of `img`, right of the icon at `icon`.
+        pub fn counter_text(&self, img: &Image, icon: Rect, area: Rect) -> Option<u64> {
+            let word = counter_word(img, icon, area.clamp(img.w, img.h))?;
+            parse_counter(&self.counter_font.read(img, &word)?)
         }
 
         /// "Fulfill From Inventory"'s numbers, placed from its Gold Gain label (`label`, as
@@ -14146,6 +14165,93 @@ pub mod vision {
             .count()
     }
 
+    /// Where the number of a HUD counter is written in `area` of `img`, right of its `icon`:
+    /// the characters close together (a decimal point too faint to see leaves a gap wider than
+    /// [`WORD_GAP`]) about the middle of the counter, where the game centres them. `None` if something may have changed how it reads:
+    /// - Digits too tall for the icon, or right at the area's edge: the icon matched inside a
+    ///   bigger one (the HUD is set larger than it is being read at), and the area ends in the
+    ///   middle of the number ("30.36M" read as 30 and "31.43M" as 31: live).
+    /// - Light on the number that isn't its own. A sale's coins make the coin flash and throw
+    ///   sparkles over the counter for about a second. In front of the number one read as a
+    ///   digit ("4" most often: 400,000,000 gold too much, live), on it one turns a digit into
+    ///   another. Around their white middle they glow yellow, while a clean number has nothing
+    ///   bright and coloured in or around it (at most 165 of 255, over 600 pictures).
+    ///   (The coins themselves fly in behind the counter.)
+    /// - Characters that aren't on one line, as tall as each other (but for "." and ",").
+    fn counter_word(img: &Image, icon: Rect, area: Rect) -> Option<Vec<Rect>> {
+        // About the digits' height (0.36 to 0.46 of the icon's, which swells as coins land), and
+        // where the middle of the number is.
+        let digit = icon.h as f32 * 0.4;
+        let middle = (icon.x + icon.w / 2) as f32 + icon.w as f32 * 1.55;
+        let mut words: Vec<Vec<Rect>> = Vec::new();
+        for r in runs(img, area) {
+            match words.last_mut() {
+                Some(w)
+                    if w.last()
+                        .is_some_and(|l| (r.x - (l.x + l.w)) as f32 <= digit * 0.9) =>
+                {
+                    w.push(r)
+                }
+                _ => words.push(vec![r]),
+            }
+        }
+        let mut word = words.into_iter().find(|w| {
+            let (first, last) = (w[0], w[w.len() - 1]);
+            (first.x..last.x + last.w).contains(&(middle as u32))
+        })?;
+        let tall = word.iter().map(|r| r.h).max()?;
+        // A sparkle's middle a word's gap in front of the number is no part of it.
+        while word.len() > 1
+            && word[0].h * 2 < tall
+            && (word[1].x - word[0].x - word[0].w) as f32 > digit * WORD_GAP
+        {
+            word.remove(0);
+        }
+        let (first, last) = (word[0], word[word.len() - 1]);
+        let (x0, x1) = (first.x, last.x + last.w);
+        // (Nearer to the edge than two digits are to each other, another may be outside it.)
+        let edge = (digit * 0.25).ceil() as u32;
+        if x0 < area.x + edge
+            || x1 + edge > area.x + area.w
+            || !(0.8..=1.25).contains(&(tall as f32 / digit))
+            || ((x0 + x1) as f32 / 2.0 - middle).abs() > icon.w as f32 * 0.15
+        {
+            return None;
+        }
+        // One line: every digit from the same top to the same bottom, every mark at its foot.
+        let slack = (tall / 5).max(2);
+        let (top, foot) = word
+            .iter()
+            .filter(|r| r.h * 2 >= tall)
+            .fold((u32::MAX, 0), |(t, f), r| (t.min(r.y), f.max(r.y + r.h)));
+        let in_line = |r: &Rect| {
+            if r.h * 2 < tall {
+                r.y >= top + tall / 2
+            } else {
+                r.y <= top + slack && r.y + r.h + slack >= foot
+            }
+        };
+        if !word.iter().all(in_line) {
+            return None;
+        }
+        let near = (tall / 4).max(1);
+        let around = Rect::new(
+            x0.saturating_sub(near),
+            top.saturating_sub(slack),
+            x1 - x0 + 2 * near,
+            foot - top + 2 * slack,
+        )
+        .clamp(img.w, img.h);
+        let glows = (around.y..around.y + around.h).any(|y| {
+            (around.x..around.x + around.w).any(|x| {
+                let p = img.get(x, y);
+                let (lo, hi) = (p[0].min(p[1]).min(p[2]), p[0].max(p[1]).max(p[2]));
+                hi >= COUNTER_GLOW && hi - lo > 60
+            })
+        });
+        (!glows).then_some(word)
+    }
+
     /// Split the text in `area` of `img` into one rect per character (left to right).
     pub fn segment(img: &Image, area: Rect) -> Vec<Rect> {
         let mut out = Vec::new();
@@ -14265,6 +14371,247 @@ pub mod vision {
         }
     }
 
+    /// The digits (and "M") of the HUD's counters, as big as the game was seen drawing them (large
+    /// HUD at 1600x900). Told apart at the size they show on screen, not shrunk to a few pixels
+    /// first as [`Glyphs`] does: there a 6, an 8 and a 9 differ by hardly more than two pictures
+    /// of the same digit do.
+    struct CounterFont {
+        refs: Vec<(char, Ink)>,
+    }
+
+    /// How light a character's pixels are (0 to 1), it and [`Ink::EDGE`] pixels around it, summed
+    /// up from the top left: the light in any part of it is then four look-ups.
+    struct Ink {
+        w: u32,
+        h: u32,
+        sums: Vec<f32>,
+    }
+
+    impl Ink {
+        /// How far around a character it reaches.
+        const EDGE: u32 = 1;
+
+        fn new(img: &Image, r: Rect) -> Self {
+            let (w, h) = (r.w + 2 * Self::EDGE, r.h + 2 * Self::EDGE);
+            let mut sums = vec![0.0; ((w + 1) * (h + 1)) as usize];
+            for y in 0..h {
+                let mut row = 0.0;
+                for x in 0..w {
+                    row += lightness(
+                        img,
+                        (r.x + x) as i64 - Self::EDGE as i64,
+                        (r.y + y) as i64 - Self::EDGE as i64,
+                    );
+                    sums[((y + 1) * (w + 1) + x + 1) as usize] =
+                        sums[(y * (w + 1) + x + 1) as usize] + row;
+                }
+            }
+            Self {
+                w: r.w,
+                h: r.h,
+                sums,
+            }
+        }
+
+        /// The light left of `x` and above `y`, in pixels from the character's corner.
+        fn upto(&self, x: f32, y: f32) -> f32 {
+            let edge = Self::EDGE as f32;
+            let (w, h) = (self.w + 2 * Self::EDGE, self.h + 2 * Self::EDGE);
+            let x = (x + edge).clamp(0.0, w as f32);
+            let y = (y + edge).clamp(0.0, h as f32);
+            let (x0, y0) = ((x as u32).min(w - 1), (y as u32).min(h - 1));
+            let (fx, fy) = (x - x0 as f32, y - y0 as f32);
+            let at = |x: u32, y: u32| self.sums[(y * (w + 1) + x) as usize];
+            let top = at(x0, y0) * (1.0 - fx) + at(x0 + 1, y0) * fx;
+            let low = at(x0, y0 + 1) * (1.0 - fx) + at(x0 + 1, y0 + 1) * fx;
+            top * (1.0 - fy) + low * fy
+        }
+    }
+
+    /// How light a pixel is as text is: white 1, the panel and the text's outline about 0.
+    fn lightness(img: &Image, x: i64, y: i64) -> f32 {
+        if x < 0 || y < 0 || x >= img.w as i64 || y >= img.h as i64 {
+            return 0.0;
+        }
+        let p = img.get(x as u32, y as u32);
+        p[0].min(p[1]).min(p[2]) as f32 / 255.0
+    }
+
+    impl CounterFont {
+        fn build() -> Self {
+            let (img, _) = decode("text_counter");
+            let chars = runs(&img, Rect::new(0, 0, img.w, img.h));
+            assert_eq!(chars.len(), 11, "text_counter should hold 0 to 9 and M");
+            Self {
+                refs: "0123456789M"
+                    .chars()
+                    .zip(chars.into_iter().map(|r| Ink::new(&img, r)))
+                    .collect(),
+            }
+        }
+
+        /// How unlike `ink` the character `seen` is (0: the same, 1: nothing alike), drawn as big
+        /// as it: `w` by `h` pixels, its edges `off` (left, right, top, bottom) of a pixel out.
+        fn unlike(ink: &Ink, seen: &[f32], (w, h): (u32, u32), off: [f32; 4]) -> f32 {
+            let [left, right, top, bottom] = off;
+            let kx = ink.w as f32 / (w as f32 + left + right);
+            let ky = ink.h as f32 / (h as f32 + top + bottom);
+            let edge = Ink::EDGE as f32;
+            let row = |y: u32| -> Vec<f32> {
+                (0..=w + 2 * Ink::EDGE)
+                    .map(|x| ink.upto((x as f32 - edge + left) * kx, (y as f32 - edge + top) * ky))
+                    .collect()
+            };
+            let mut drawn = Vec::with_capacity(seen.len());
+            let mut above = row(0);
+            for y in 1..=h + 2 * Ink::EDGE {
+                let below = row(y);
+                let cells = below.windows(2).zip(above.windows(2));
+                drawn.extend(cells.map(|(b, a)| b[1] - b[0] - a[1] + a[0]));
+                above = below;
+            }
+            1.0 - correlation(&drawn, seen)
+        }
+
+        /// [`Self::unlike`] at best: a character's edges fall anywhere in a pixel.
+        fn unlike_at_best(ink: &Ink, seen: &[f32], size: (u32, u32)) -> f32 {
+            const OFF: [f32; 3] = [0.0, -0.4, 0.4];
+            let pairs = || OFF.into_iter().flat_map(|a| OFF.map(|b| (a, b)));
+            let (mut best, mut sides) = (f32::MAX, (0.0, 0.0));
+            for (l, r) in pairs() {
+                let u = Self::unlike(ink, seen, size, [l, r, 0.0, 0.0]);
+                if u < best {
+                    (best, sides) = (u, (l, r));
+                }
+            }
+            pairs()
+                .map(|(t, b)| Self::unlike(ink, seen, size, [sides.0, sides.1, t, b]))
+                .fold(best, f32::min)
+        }
+
+        /// The character in `r`, how unlike its reference it is, and how unlike the next best.
+        fn best(&self, img: &Image, r: Rect) -> Option<(char, f32, f32)> {
+            let seen: Vec<f32> = (0..r.h as i64 + 2)
+                .flat_map(|y| (0..r.w as i64 + 2).map(move |x| (x, y)))
+                .map(|(x, y)| lightness(img, r.x as i64 + x - 1, r.y as i64 + y - 1))
+                .collect();
+            let aspect = r.w as f32 / r.h as f32;
+            let mut found: Vec<(f32, char, &Ink)> = self
+                .refs
+                .iter()
+                .filter(|(_, ink)| (ink.w as f32 / ink.h as f32 / aspect).ln().abs() < 0.55)
+                .map(|(ch, ink)| (Self::unlike(ink, &seen, (r.w, r.h), [0.0; 4]), *ch, ink))
+                .collect();
+            found.sort_by(|a, b| a.0.total_cmp(&b.0));
+            found.truncate(3);
+            for f in &mut found {
+                f.0 = Self::unlike_at_best(f.2, &seen, (r.w, r.h));
+            }
+            found.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let &(off, ch, _) = found.first()?;
+            Some((ch, off, found.get(1).map_or(1.0, |f| f.0)))
+        }
+
+        /// How much lighter the foot of the gap from `a` to `b` is than the rest of it: a decimal
+        /// point too small to be as light as text shows as that.
+        fn faint_mark(img: &Image, a: Rect, b: Rect) -> f32 {
+            let (x0, x1) = (a.x + a.w, b.x);
+            let (top, foot) = (a.y.min(b.y), (a.y + a.h).max(b.y + b.h));
+            let row = |y: u32| {
+                (x0..x1)
+                    .map(|x| lightness(img, x as i64, y as i64))
+                    .sum::<f32>()
+                    / (x1 - x0) as f32
+            };
+            let tall = foot - top;
+            let mean =
+                |from: u32, to: u32| (from..to).map(row).sum::<f32>() / (to - from).max(1) as f32;
+            mean(foot - (tall / 5).max(1), foot) - mean(top, foot - tall * 2 / 5)
+        }
+
+        /// The characters in `r`, one or several touching ones (at small sizes, in `tall` pixels
+        /// high text), if each is plainly the one it is. (In 380,000 of them, at every window size,
+        /// the wrong character was hardly ever the best, and then the right one was as near. But
+        /// for "1": half a "3", the rest of it too dim to be seen, is at least 0.16 off one, and a
+        /// real "1" at most 0.11.)
+        fn chars(&self, img: &Image, r: Rect, tall: u32) -> Option<String> {
+            if r.w * 20 <= tall * 19
+                && let Some((ch, off, next)) = self.best(img, r)
+                && off < if ch == '1' { 0.13 } else { 0.2 }
+                && next > off * 1.3
+            {
+                return Some(ch.to_string());
+            }
+            // Cut where the least light is, a digit's width in: what is left of it is one
+            // character, right of it one or more.
+            if r.w * 20 <= tall * 14 {
+                return None;
+            }
+            let light = |x: u32| -> f32 {
+                (r.y..r.y + r.h)
+                    .map(|y| lightness(img, x as i64, y as i64))
+                    .sum()
+            };
+            let mut cuts: Vec<u32> = (r.x + (tall / 5).max(2)..r.x + r.w - (tall / 5).max(2))
+                .take_while(|x| (x - r.x) * 20 <= tall * 15)
+                .collect();
+            cuts.sort_by(|&a, &b| light(a).total_cmp(&light(b)));
+            cuts.iter().take(3).find_map(|&x| {
+                let mut left = runs(img, Rect::new(r.x, r.y, x - r.x, r.h));
+                let mut right = runs(img, Rect::new(x + 1, r.y, r.x + r.w - x - 1, r.h));
+                let (left, right) = (
+                    left.pop().filter(|_| left.is_empty())?,
+                    right.pop().filter(|_| right.is_empty())?,
+                );
+                let first = self.chars(img, left, tall)?;
+                Some(first + &self.chars(img, right, tall)?)
+            })
+        }
+
+        /// The number written in `word` (its [`runs`] in `img`), if every character of it is
+        /// plainly the one it is.
+        fn read(&self, img: &Image, word: &[Rect]) -> Option<String> {
+            let tall = word.iter().map(|r| r.h).max()?;
+            let mark = |r: &Rect| r.h * 2 < tall;
+            let mut out = String::new();
+            for (i, r) in word.iter().enumerate() {
+                if mark(r) {
+                    out.push('.');
+                    continue;
+                }
+                if let Some(before) = i.checked_sub(1).map(|i| word[i]).filter(|b| !mark(b)) {
+                    // Digits stand up to about 0.3 of their height apart. Farther, or with some
+                    // light at its foot, there is a decimal point in the gap.
+                    let gap = (r.x - before.x - before.w) as f32 / tall as f32;
+                    if gap > 0.25 {
+                        let foot = Self::faint_mark(img, before, *r);
+                        if foot > if gap < 0.35 { 0.2 } else { 0.1 } {
+                            out.push('.');
+                        } else if gap >= 0.35 {
+                            return None;
+                        }
+                    }
+                }
+                out += &self.chars(img, *r, tall)?;
+            }
+            Some(out)
+        }
+    }
+
+    /// How alike two pictures of as many pixels are, whatever their brightness and contrast.
+    fn correlation(a: &[f32], b: &[f32]) -> f32 {
+        let n = a.len() as f32;
+        let (ma, mb) = (a.iter().sum::<f32>() / n, b.iter().sum::<f32>() / n);
+        let (mut ab, mut aa, mut bb) = (0.0, 0.0, 0.0);
+        for (x, y) in a.iter().zip(b) {
+            let (x, y) = (x - ma, y - mb);
+            ab += x * y;
+            aa += x * x;
+            bb += y * y;
+        }
+        ab / (aa * bb).sqrt().max(1e-6)
+    }
+
     /// Energy as a % of max from the counter's text ("118/290"). Anything else in it, like a
     /// character that didn't read ('?') or a stray mark, may be a digit of the number: then it
     /// is no reading, as a wrong one costs gold ("?93/293", taken for 93, gave discounts at
@@ -14297,6 +14644,22 @@ pub mod vision {
         };
         let v: f64 = num.parse().ok()?;
         (v >= 0.0).then(|| (v * mult).round() as u64)
+    }
+
+    /// A HUD counter's number, only as the game writes it: "347", "5,697", "46.6M", "46.59M". One
+    /// with its decimal point lost ("2986M", for 29.86M) or a mark too many is none.
+    pub fn parse_counter(s: &str) -> Option<u64> {
+        let Some(num) = s.strip_suffix(['K', 'M', 'B']) else {
+            return parse_grouped(&s.replace('.', ","));
+        };
+        let digits = |d: &str, most: usize| {
+            (1..=most).contains(&d.len()) && d.bytes().all(|b| b.is_ascii_digit())
+        };
+        let well_formed = match num.split_once(['.', ',']) {
+            Some((whole, part)) => digits(whole, 3) && digits(part, 2),
+            None => digits(num, 3),
+        };
+        parse_amount(s).filter(|_| well_formed)
     }
 
     /// A gold price as the game writes it under a buy button: "500", "2,500", "1,250,000". Only
@@ -14372,6 +14735,10 @@ pub mod vision {
     /// A gap between two characters over this much of the text's height is one between words
     /// (digits in a number sit up to about a quarter of it apart; "12 Hours" over 0.4).
     const WORD_GAP: f32 = 0.35;
+
+    /// A coloured pixel this bright on or by a HUD counter's number is a sparkle's glow (see
+    /// [`counter_word`]): over a clean one the panel behind it is at most 165.
+    const COUNTER_GLOW: u8 = 185;
 
     /// No furniture upgrade or expansion costs less, or more, than this much gold.
     const PRICE_MIN: u64 = 100;

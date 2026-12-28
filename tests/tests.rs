@@ -312,6 +312,7 @@ mod settings {
 mod stats {
     use coinkeeper::stats::{self, History, Knob, Metric, Outcome, SAMPLE_SECS};
     use coinkeeper::types::{AutoScope, BotStats, Settings, Tuning};
+    use std::time::{Duration, Instant};
 
     #[test]
     fn student_t_tail_matches_tables() {
@@ -338,31 +339,468 @@ mod stats {
         assert!(stats::welch(&[1.0], &better).is_none());
     }
 
+    /// The gold counter as the bot looks at it over time.
+    struct Counter {
+        s: BotStats,
+        now: Instant,
+    }
+
+    impl Counter {
+        fn new() -> Self {
+            Self {
+                s: BotStats::default(),
+                now: Instant::now(),
+            }
+        }
+
+        /// It reads `gold` for `secs`, one look every `every_ms`.
+        fn looks(&mut self, gold: Option<u64>, secs: u64, every_ms: u64) -> &mut Self {
+            for _ in 0..(secs * 1000 / every_ms).max(1) {
+                self.now += Duration::from_millis(every_ms);
+                self.s.see_gold(gold, self.now);
+            }
+            self
+        }
+
+        fn shows(&mut self, gold: u64, secs: u64) -> &mut Self {
+            self.looks(Some(gold), secs, 500)
+        }
+
+        fn earned(&self) -> u64 {
+            self.s.gold_earned
+        }
+    }
+
     #[test]
     fn gold_earned_counts_rises_not_spending_or_misreads() {
-        let mut s = BotStats::default();
-        for g in [
-            30_240_000, 30_250_000, 30_250_000, 30_270_000, // +30k
-            3_027_000,  // a dropped digit: not trusted
-            30_280_000, // +10k
-            30_080_000, // 200k spent: not earned
-            30_090_000, // +10k
+        let mut c = Counter::new();
+        c.shows(30_240_000, 20);
+        // Small rises count at once.
+        c.shows(30_250_000, 0);
+        assert_eq!(c.earned(), 10_000);
+        c.shows(30_270_000, 2).shows(3_027_000, 3); // a dropped digit
+        c.shows(30_280_000, 2);
+        c.s.build_gold_spent += 200_000;
+        c.shows(30_080_000, 15);
+        c.shows(30_090_000, 0).looks(None, 5, 500);
+        assert_eq!(c.earned(), 50_000);
+        assert_eq!(c.s.gold, Some(30_090_000));
+        // A real big change that lasts is believed, and counted once.
+        c.shows(30_090_000, 60).shows(40_000_000, 5);
+        assert_eq!((c.earned(), c.s.gold), (50_000, Some(30_090_000)));
+        c.shows(40_000_000, 60).shows(40_010_000, 5);
+        assert_eq!(c.earned(), 50_000 + 9_910_000 + 10_000);
+        assert_eq!(c.s.gold, Some(40_010_000));
+    }
+
+    #[test]
+    fn misread_gold_is_never_earned_however_long_it_lasts() {
+        // (Real ones: a digit too many, cut off, one digit wrong. Up and down.)
+        let cases = [
+            (46_460_000, 446_460_000),
+            (30_360_000, 30),
+            (31_430_000, 31),
+            (30_360_000, 3_036),
+            (46_460_000, 4_646_000),
+            (46_460_000, 46_860_000),
+            (46_460_000, 45_460_000),
+        ];
+        for (real, wrong) in cases {
+            for secs in [0, 1, 8, 30, 90, 240] {
+                for every in [100, 700, 4_000] {
+                    let what = format!("{real} read as {wrong} for {secs} s, looks {every} ms");
+                    let mut c = Counter::new();
+                    c.looks(Some(real), 90, every);
+                    c.looks(Some(wrong), secs, every);
+                    if secs <= 8 {
+                        assert_eq!(c.s.gold, Some(real), "{what}");
+                    }
+                    c.looks(Some(real + 20_000), 120, every);
+                    assert_eq!(c.earned(), 20_000, "{what}");
+                    assert_eq!(c.s.gold, Some(real + 20_000), "{what}");
+                }
+            }
+        }
+        // Coming and going, with a hidden counter in between.
+        let mut c = Counter::new();
+        c.shows(46_460_000, 60);
+        for _ in 0..50 {
+            c.shows(446_460_000, 3).looks(None, 30, 500);
+            c.shows(446_460_000, 1).shows(46_460_000, 1);
+        }
+        assert_eq!((c.earned(), c.s.gold), (0, Some(46_460_000)));
+        // Gold came in while a long one lasted: only that counts.
+        c.shows(446_460_000, 90).shows(46_660_000, 20);
+        assert_eq!((c.earned(), c.s.gold), (200_000, Some(46_660_000)));
+    }
+
+    #[test]
+    fn a_misread_at_the_start_of_a_session_earns_nothing() {
+        for (wrong, longest) in [(30, 300), (3_036, 300), (3_036_000, 50), (330_360_000, 50)] {
+            for secs in [0, 5, 20, longest] {
+                let mut c = Counter::new();
+                c.shows(wrong, secs).shows(30_360_000, 120);
+                assert_eq!(c.earned(), 0, "{wrong} for {secs} s");
+                assert_eq!(c.s.gold, Some(30_360_000), "{wrong} for {secs} s");
+                c.shows(30_370_000, 0);
+                assert_eq!(c.earned(), 10_000, "{wrong} for {secs} s");
+            }
+        }
+        // Nothing is shown before it is sure.
+        let mut c = Counter::new();
+        assert_eq!(c.shows(30, 2).s.gold, None);
+    }
+
+    #[test]
+    fn real_big_changes_of_gold_count() {
+        // A small shop: every sale is a big change.
+        let mut c = Counter::new();
+        c.shows(1_000, 70);
+        for n in 1..=20 {
+            c.shows(1_000 + 500 * n, 12);
+        }
+        assert_eq!(c.earned(), 10_000);
+        // A trade worth many times what it has, then nearly all of it spent, then another.
+        c.shows(90_000, 70);
+        assert_eq!(c.earned(), 89_000);
+        c.s.build_gold_spent += 78_000;
+        c.shows(12_000, 70).shows(95_000, 70);
+        assert_eq!(c.earned(), 89_000 + 83_000);
+        // Sales faster than a jump settles aren't lost.
+        for n in 1..=30 {
+            c.shows(95_000 + 5_000 * n, 4);
+        }
+        c.shows(245_000, 70);
+        assert_eq!(c.earned(), 89_000 + 83_000 + 150_000);
+        // Sales right after a purchase.
+        let mut c = Counter::new();
+        c.shows(46_460_000, 60).shows(46_160_000, 4);
+        c.s.build_gold_spent += 300_000;
+        c.shows(46_180_000, 4).shows(46_200_000, 20);
+        assert_eq!((c.earned(), c.s.gold), (40_000, Some(46_200_000)));
+        // Gold that rose while the counter was hidden (looks go on without it).
+        let mut c = Counter::new();
+        c.shows(20_000_000, 70)
+            .looks(None, 600, 1_000)
+            .shows(26_000_000, 70);
+        assert_eq!(c.earned(), 6_000_000);
+        // The bot was paused (no looks at all): what the player earned isn't the bot's.
+        c.now += Duration::from_secs(3600);
+        c.shows(40_000_000, 60).shows(40_010_000, 1);
+        assert_eq!(c.earned(), 6_010_000);
+    }
+
+    #[test]
+    fn a_misread_across_samples_spoils_none_of_them() {
+        let (mut h, mut s) = (History::default(), Settings::default());
+        let mut c = Counter::new();
+        let mut now = 1_800_000_000;
+        let mut play = |h: &mut History, c: &mut Counter, gold: u64, secs: u64| {
+            for _ in 0..secs {
+                now += 1;
+                c.shows(gold, 1);
+                c.s.session_secs += 1;
+                h.tick(now, &c.s, true, &mut s);
+            }
+        };
+        // Short of a sample's end, 446M is read for a moment; then for minutes, past the end of
+        // the next one.
+        play(&mut h, &mut c, 46_460_000, 295);
+        play(&mut h, &mut c, 446_460_000, 20);
+        play(&mut h, &mut c, 46_480_000, 200);
+        play(&mut h, &mut c, 446_480_000, 200);
+        play(&mut h, &mut c, 46_490_000, 600);
+        assert_eq!(c.earned(), 30_000);
+        let gold: Vec<u64> = h.samples.iter().map(|x| x.gold).collect();
+        assert_eq!(gold.iter().sum::<u64>(), 30_000, "{gold:?}");
+        // One digit wrong for long enough to count; the market pays before it ends. It is taken
+        // back from the sample that counted it.
+        let old = h.samples.len();
+        play(&mut h, &mut c, 46_690_000, 400);
+        c.s.market_gold += 150_000;
+        play(&mut h, &mut c, 46_840_000, 100);
+        play(&mut h, &mut c, 46_640_000, 400);
+        let gold: Vec<u64> = h.samples[old..].iter().map(|x| x.gold).collect();
+        assert_eq!(gold.iter().sum::<u64>(), 150_000, "{gold:?}");
+        let market: Vec<u64> = h.samples[old..].iter().map(|x| x.market_gold).collect();
+        assert_eq!(gold, market);
+    }
+
+    #[test]
+    fn gold_spent_and_market_gold_are_told_from_misreads() {
+        // A trade paid, then as much spent: earned all the same. Then the other way around.
+        let mut c = Counter::new();
+        c.shows(46_460_000, 180);
+        c.s.market_gold += 200_000;
+        c.shows(46_660_000, 160);
+        c.s.build_gold_spent += 200_000;
+        c.shows(46_460_000, 260);
+        assert_eq!(c.earned(), 200_000);
+        c.s.trade_gold_spent += 200_000;
+        c.shows(46_260_000, 160);
+        c.s.market_gold += 200_000;
+        c.shows(46_460_000, 260);
+        assert_eq!(c.earned(), 400_000);
+        // A small purchase shows before it is reported, one after; sales go on.
+        c.shows(46_440_000, 3);
+        c.s.build_gold_spent += 20_000;
+        c.shows(46_450_000, 60);
+        c.s.build_gold_spent += 20_000;
+        c.shows(46_450_000, 2).shows(46_430_000, 200);
+        assert_eq!(c.earned(), 410_000);
+        // Paid and spent within seconds, or while the counter was hidden.
+        let mut c = Counter::new();
+        c.shows(46_460_000, 100);
+        c.s.market_gold += 200_000;
+        c.shows(46_660_000, 5);
+        c.s.build_gold_spent += 200_000;
+        c.shows(46_460_000, 200);
+        assert_eq!(c.earned(), 200_000);
+        c.s.market_gold += 100_000;
+        c.looks(None, 100, 500);
+        c.s.build_gold_spent += 100_000;
+        c.looks(None, 200, 500).shows(46_460_000, 200);
+        assert_eq!(c.earned(), 300_000);
+        // Spent while the counter was hidden for long.
+        c.s.build_gold_spent += 200_000;
+        c.looks(None, 600, 500).shows(46_260_000, 200);
+        assert_eq!(c.earned(), 300_000);
+        // Paid in a session's first minute.
+        for (start, paid) in [(12_000, 80_000), (2_000_000, 3_000_000)] {
+            let mut c = Counter::new();
+            c.shows(start, 45);
+            c.s.market_gold += paid;
+            c.shows(start + paid, 100);
+            assert_eq!(c.earned(), paid);
+        }
+        // A big trade doubles a shop's gold.
+        let mut c = Counter::new();
+        c.shows(2_000_000, 90);
+        c.s.market_gold += 3_000_000;
+        c.shows(5_000_000, 90);
+        assert_eq!(c.earned(), 3_000_000);
+    }
+
+    #[test]
+    fn a_misread_ends_with_what_really_came_in() {
+        // One digit wrong, and gold came in meanwhile.
+        let mut c = Counter::new();
+        c.shows(42_660_000, 90).shows(42_860_000, 15);
+        c.shows(42_720_000, 70);
+        assert_eq!(c.earned(), 60_000);
+        // Two misreads in a row, a long one and another.
+        let mut c = Counter::new();
+        c.shows(46_460_000, 100).shows(446_460_000, 90);
+        c.shows(46_860_000, 20).shows(46_460_000, 100);
+        assert_eq!((c.earned(), c.s.gold), (0, Some(46_460_000)));
+        // The app closed, or the user's turn, while one digit is wrong.
+        let mut c = Counter::new();
+        c.shows(42_660_000, 270).shows(42_860_000, 40);
+        assert_eq!(c.earned(), 0);
+        c.s.away();
+        c.shows(42_660_000, 100);
+        assert_eq!(c.earned(), 0);
+        // Its last digit, over and over.
+        let mut c = Counter::new();
+        c.shows(37_280_000, 60);
+        for _ in 0..50 {
+            c.shows(37_290_000, 1).shows(37_280_000, 5);
+            c.shows(37_270_000, 1).shows(37_280_000, 5);
+        }
+        assert_eq!(c.earned(), 0);
+        // A digit too many never counts, not even while it lasts (the app may be closed then).
+        let mut c = Counter::new();
+        c.shows(46_460_000, 90).shows(446_460_000, 660);
+        assert_eq!(c.earned(), 0);
+        c.shows(446_480_000, 300).shows(46_480_000, 300);
+        assert_eq!((c.earned(), c.s.gold), (20_000, Some(46_480_000)));
+        // A small shop's first sales.
+        let mut c = Counter::new();
+        for gold in [10_000, 10_500, 11_000, 11_500, 12_000] {
+            c.shows(gold, 4);
+        }
+        assert_eq!(c.earned(), 2_000);
+        // However short the user's turn was, what came in then isn't the bot's.
+        let mut c = Counter::new();
+        c.shows(46_460_000, 150);
+        c.s.away();
+        c.now += Duration::from_secs(30);
+        c.shows(48_460_000, 100).shows(48_470_000, 100);
+        assert_eq!((c.earned(), c.s.gold), (10_000, Some(48_470_000)));
+    }
+
+    #[test]
+    fn auto_plays_a_round_again_when_its_gold_was_misread() {
+        let (mut h, mut s) = (History::default(), Settings::default());
+        s.tuning = Tuning::Auto;
+        s.auto_every_mins = 24;
+        let mut c = Counter::new();
+        let mut now = 1_800_000_000;
+        let mut blocks = Vec::new();
+        for (gold, secs) in [(46_460_000, 200), (46_660_000, 300), (46_460_000, 15)] {
+            for _ in 0..secs {
+                now += 1;
+                c.shows(gold, 1);
+                c.s.session_secs += 1;
+                h.tick(now, &c.s, true, &mut s);
+            }
+            blocks.push(h.test.as_ref().map_or(0, |t| t.blocks.len()));
+        }
+        assert!(blocks[1] > 0 && blocks[2] == 0, "{blocks:?}");
+        assert_eq!(h.samples.iter().map(|x| x.gold).sum::<u64>(), 0);
+    }
+
+    fn sample(t: u64, gold: u64) -> stats::Sample {
+        stats::Sample {
+            t,
+            secs: 300,
+            gold,
+            customers: 3,
+            ..Default::default()
+        }
+    }
+
+    /// `h` written out and loaded again.
+    fn reload(h: &History, name: &str) -> History {
+        let path = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
+        std::fs::write(&path, serde_json::to_string(h).unwrap()).unwrap();
+        let h = History::load_from(path.clone());
+        let _ = std::fs::remove_file(&path);
+        h
+    }
+
+    #[test]
+    fn misread_gold_in_an_old_history_is_left_out() {
+        let start = 1_797_000_000;
+        let mut h = History::default();
+        for i in 1..=400 {
+            h.samples.push(sample(start + i * 300, 10_000 * (i % 4)));
+        }
+        let clean = h.rate(Metric::Gold, start, start + 400 * 300).unwrap();
+        for (i, gold) in [
+            (50, 30_359_970),
+            (90, 31_429_969),
+            (150, 400_030_000),
+            (300, 400_030_000),
+            // One digit taken for another: 42.66M as 42.86M, 46.4M as 46.5M.
+            (320, 230_000),
+            (321, 220_000),
+            (350, 130_000),
         ] {
-            s.see_gold(Some(g));
+            h.samples[i].gold = gold;
         }
-        s.see_gold(None);
-        assert_eq!(s.gold_earned, 50_000);
-        assert_eq!(s.gold, Some(30_090_000));
-        // A real big change shows twice in a row and is then believed, and counted once.
-        s.see_gold(Some(40_000_000));
-        s.see_gold(Some(40_000_000));
-        s.see_gold(Some(40_010_000));
-        assert_eq!(s.gold_earned, 50_000 + 9_910_000 + 10_000);
-        let mut s = BotStats::default();
-        for g in [10_000, 12_000, 12_000, 12_000] {
-            s.see_gold(Some(g));
+        // A busy while, a trade the market is known to have paid, and a real big sale since the
+        // counting is right.
+        h.samples[205].gold = 70_000;
+        h.samples[395].gold = 25_000_000;
+        h.samples[395].gold_checked = true;
+        (h.samples[210].gold, h.samples[210].market_gold) = (150_000_000, 149_990_000);
+        // Auto's verdicts: one spoiled by sample 150, one before any misread, one kept.
+        let change = |i: u64, gain, outcome| stats::Change {
+            t: start + i * 300,
+            knob: Knob::RequestPay,
+            from: 150,
+            to: 175,
+            outcome,
+            gain,
+            p: Some(0.195),
+            note: "not clearly better".into(),
+        };
+        h.changes = vec![
+            change(20, Some(-1.0), Outcome::Reverted),
+            change(140, Some(3638.4), Outcome::Reverted),
+            change(152, Some(0.2), Outcome::Reverted),
+            change(290, Some(0.1), Outcome::Kept),
+        ];
+        // As an older version saved it.
+        let mut old = serde_json::to_value(&h).unwrap();
+        for (i, s) in old["samples"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .enumerate()
+        {
+            s.as_object_mut().unwrap().remove("gold_misread");
+            if i != 395 {
+                s.as_object_mut().unwrap().remove("gold_checked");
+            }
         }
-        assert_eq!(s.gold_earned, 2_000);
+        let h = reload(&serde_json::from_value(old).unwrap(), "history-repair.json");
+        let marked: Vec<usize> = (0..400).filter(|&i| h.samples[i].gold_misread).collect();
+        assert_eq!(marked, [50, 90, 150, 300, 320, 321, 350]);
+        let end = start + 400 * 300;
+        let gold = h.rate(Metric::Gold, start, end).unwrap();
+        let want = clean + 175_000_000.0 / (393.0 / 12.0);
+        assert!((gold - want).abs() < want * 0.01, "{gold} vs {want}");
+        let points = h.series(Metric::Gold, start, end, 300);
+        assert_eq!(points.len(), 393);
+        // The rest of those samples stands.
+        assert_eq!(h.rate(Metric::Customers, start, end), Some(36.0));
+        assert_eq!(h.played_secs(start, end), 400 * 300);
+        // The nonsense verdict is gone; the others aren't touched.
+        assert_eq!(h.changes[1].outcome, Outcome::Stopped);
+        assert_eq!((h.changes[1].gain, h.changes[1].p), (None, None));
+        assert!(!h.changes[1].result().contains('%'));
+        assert_eq!(h.changes[0].gain, Some(-1.0));
+        assert_eq!(h.changes[2].outcome, Outcome::Reverted);
+        assert_eq!(h.changes[3].outcome, Outcome::Kept);
+        // Loading it again changes nothing.
+        let again = reload(&h, "history-repair-2.json");
+        assert_eq!((&again.samples, &again.changes), (&h.samples, &h.changes));
+    }
+
+    #[test]
+    fn a_small_or_new_history_keeps_all_its_gold() {
+        let start = 1_797_000_000;
+        let histories: [&[u64]; 4] = [
+            // Just started: a big trade in the first minutes.
+            &[0, 0, 150_000_000],
+            // A new shop, taking off.
+            &[0, 12, 150, 90, 4_000, 250_000],
+            &[2_000_000],
+            &[0, 0, 0, 0, 0, 0, 9_999_999],
+        ];
+        for (n, golds) in histories.iter().enumerate() {
+            let mut h = History::default();
+            for (i, &g) in golds.iter().enumerate() {
+                h.samples.push(sample(start + i as u64 * 300, g));
+            }
+            let h = reload(&h, &format!("history-small-{n}.json"));
+            assert!(h.samples.iter().all(|s| !s.gold_misread), "{golds:?}");
+        }
+        // Too few samples to tell what is usual, but no shop earns this.
+        let mut h = History::default();
+        for (i, gold) in [10_000, 400_010_000, 10_000].into_iter().enumerate() {
+            h.samples.push(sample(start + i as u64 * 300, gold));
+        }
+        let h = reload(&h, "history-few.json");
+        assert_eq!(h.rate(Metric::Gold, 0, start + 900), Some(120_000.0));
+        let mut h = History::default();
+        h.samples.push(sample(start, 10_000));
+        h.samples.push(sample(start + 300, 400_010_000));
+        let h = reload(&h, "history-two.json");
+        assert_eq!(h.rate(Metric::Gold, 0, start + 900), Some(120_000.0));
+        // Gold the market is known to have paid stands, whatever else was misread.
+        let mut h = History::default();
+        for i in 0..10 {
+            h.samples.push(sample(start + i * 300, 10_000));
+        }
+        (h.samples[3].gold, h.samples[3].market_gold) = (20_200_000, 20_000_000);
+        (h.samples[5].gold, h.samples[5].market_gold) = (30_359_970, 30_359_970);
+        h.samples[6].gold = u64::MAX;
+        let h = reload(&h, "history-market.json");
+        let marked: Vec<bool> = h.samples.iter().map(|s| s.gold_misread).collect();
+        assert_eq!((0..10).filter(|&i| marked[i]).collect::<Vec<_>>(), [3, 6]);
+        let gold = h.rate(Metric::Gold, 0, start + 3_000).unwrap();
+        assert_eq!(gold, (50_359_970.0 + 70_000.0) * 12.0 / 9.0);
+        // Long and quiet, then the sale of a lifetime.
+        let mut h = History::default();
+        for i in 1..=300 {
+            h.samples.push(sample(start + i * 300, 0));
+        }
+        h.samples[299].gold = 90_000_000;
+        let h = reload(&h, "history-quiet.json");
+        assert!(h.samples.iter().all(|s| !s.gold_misread));
     }
 
     /// A stand-in shop: `gold_per_hour` by the settings, give or take 15% every 10 s.
@@ -919,6 +1357,11 @@ mod stats {
         assert_eq!(h.samples.len(), 3, "{:?}", h.samples);
         assert!(h.samples.iter().all(|x| x.secs == SAMPLE_SECS));
         assert_eq!(h.played_secs(0, shop.now), 900);
+        // The PC slept for a night: not played either.
+        shop.now += 8 * 3600;
+        shop.stats.session_secs += 8 * 3600;
+        shop.play(&mut h, &mut s, 300, by_surcharge);
+        assert!(h.samples.iter().all(|x| x.secs <= SAMPLE_SECS + 10));
     }
 
     #[test]
@@ -1710,15 +2153,20 @@ mod bot {
             .chain(PIECES.iter().map(|p| p.0))
             .flat_map(|n| vision::HUD_SIZES.map(|h| (n, h)))
             .collect();
+        side_by_side(&jobs, |&(name, hud)| check(name, hud));
+    }
+
+    /// Runs `check` on every one of `jobs`, side by side on every core.
+    fn side_by_side<T: Sync>(jobs: &[T], check: impl Fn(&T) + Sync) {
         let next = std::sync::atomic::AtomicUsize::new(0);
         let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
         std::thread::scope(|sc| {
             for _ in 0..threads {
                 sc.spawn(|| {
-                    while let Some(&(name, hud)) =
+                    while let Some(job) =
                         jobs.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
                     {
-                        check(name, hud);
+                        check(job);
                     }
                 });
             }
@@ -3007,6 +3455,233 @@ mod bot {
         ] {
             let r = read(name);
             assert_eq!((r.gold, r.gems), (Some(29_860_000), Some(347)), "{name}");
+        }
+    }
+
+    /// What the counters of the screenshots that show them say, read by eye: gold (in 10,000s, as
+    /// the game rounds it), gems, and the screenshots.
+    #[rustfmt::skip]
+    const COUNTERS: &[(u64, u64, &[&str])] = &[
+        (2986, 347, &[
+            "sell_1280x673", "sell_discounted_1280x673", "sell_out_of_stock_1280x673",
+            "market_1280x673", "city_market_1280x673", "craft_menu_1280x673",
+            "craft_ready_1280x673", "craft_ready_pulse_1280x673", "craft_running_1280x673",
+            "pass_popup_1280x673", "inventory_1600x900", "refuse_warning_1600x900",
+            "city_958x1000", "shop_958x1000", "gift_960x540", "furniture_960x540",
+        ]),
+        (2995, 347, &["crafts_ready_960x540"]),
+        (2961, 347, &["sell_arrows_big_hud_960x540"]),
+        (3024, 347, &[
+            "guild_gift_big_hud_960x540", "shop_big_hud_960x540", "offer_big_hud_960x540",
+            "offer_warning_big_hud_960x540",
+        ]),
+        (3026, 347, &["guild_gift_finish_big_hud_960x540"]),
+        (3034, 347, &["masterpiece_big_hud_960x540"]),
+        (3036, 377, &[
+            "create_listing_big_hud_960x540", "market_listings_big_hud_960x540",
+            "offer_picker_big_hud_960x540", "offer_price_big_hud_960x540",
+            "offer_price_up_big_hud_960x540", "offer_quantity_big_hud_960x540",
+            "offer_quantity_max_big_hud_960x540", "offer_duration_big_hud_960x540",
+            "offer_duration_48h_big_hud_960x540", "slot_purchase_big_hud_960x540",
+        ]),
+        (3038, 377, &["offer_summary_big_hud_960x540"]),
+        (3039, 377, &["camera_off_counter_big_hud_960x540"]),
+        (3045, 377, &["camera_on_counter_big_hud_960x540", "upgrade_trunk_big_hud_960x540"]),
+        (3046, 347, &[
+            "design_big_hud_960x540", "edit_shop_big_hud_960x540",
+            "expand_shop_big_hud_960x540", "furniture_bar_big_hud_960x540",
+            "upgrade_bin_big_hud_960x540", "upgrade_busy_big_hud_960x540",
+            "upgrade_rack_big_hud_960x540", "upgrade_running_big_hud_960x540",
+            "upgrade_complete_shop_big_hud_960x540",
+        ]),
+        (3049, 442, &["upgrade_in_progress_big_hud_960x540"]),
+        (3121, 517, &[
+            "after_sale_big_hud_960x540", "gift_offer_big_hud_960x540",
+            "finish_first_big_hud_960x540", "helper_offer_big_hud_960x540",
+            "sell_gambeson_big_hud_960x540", "refuse_warning_big_hud_960x540",
+            "shop_counter_low_big_hud_960x540", "shop_customers_under_bar_big_hud_960x540",
+            "shop_zoomed_in_big_hud_960x540",
+        ]),
+        (3126, 542, &["store_offers_big_hud_960x540"]),
+        (3131, 567, &[
+            "kings_vaults_big_hud_960x540", "shop_kings_vault_bubble_big_hud_960x540",
+        ]),
+        (3177, 567, &["shop_boots_bubble_big_hud_960x540"]),
+        (3231, 567, &["shop_kings_token_counter_big_hud_960x540"]),
+        (3728, 580, &[
+            "buy_cheap_big_hud_960x540", "buy_dear_big_hud_960x540", "buy_full_big_hud_960x540",
+            "market_offers_big_hud_960x540", "market_expired_big_hud_960x540",
+            "offer_expired_big_hud_960x540", "offer_relisted_big_hud_960x540",
+        ]),
+    ];
+
+    /// The gold and gems written on a screenshot, if it shows them.
+    fn counters_on(name: &str) -> Option<(u64, u64)> {
+        let shown = COUNTERS.iter().find(|c| c.2.contains(&name))?;
+        Some((shown.0 * 10_000, shown.1))
+    }
+
+    /// No screenshot's counters read as a number that isn't on them, at any HUD size. The large
+    /// HUD's 30.46M read as 30 at the usual size (the coin matched inside the big one, and the
+    /// area ended before ".46M": live, 30 million "earned" as the bot started), and a small
+    /// 29.86M as 2986M (its decimal point too faint to read).
+    #[test]
+    fn a_counter_reads_what_it_shows_or_nothing() {
+        let read = std::sync::atomic::AtomicUsize::new(0);
+        each_screen(|name, hud| {
+            let r = read_hud(name, hud);
+            let shown = counters_on(name);
+            if let Some(g) = r.gold {
+                assert_eq!(Some(g), shown.map(|s| s.0), "gold of {name} at HUD {hud}");
+                read.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            if let Some(g) = r.gems {
+                assert_eq!(Some(g), shown.map(|s| s.1), "gems of {name} at HUD {hud}");
+            }
+        });
+        let shown: usize = COUNTERS.iter().map(|c| c.2.len()).sum();
+        assert!(read.into_inner() >= shown);
+
+        for (s, v) in [
+            ("347", Some(347)),
+            ("5,697", Some(5_697)),
+            ("46.6M", Some(46_600_000)),
+            ("46,59M", Some(46_590_000)),
+            ("2986M", None),
+            ("46.59.M", None),
+            (".46.59M", None),
+            ("46.", None),
+            ("6,59", None),
+            ("46?59M", None),
+            ("M", None),
+            ("", None),
+        ] {
+            assert_eq!(vision::parse_counter(s), v, "{s:?}");
+        }
+    }
+
+    /// The same in windows of other sizes. A 6, an 8 and a 9 a few pixels tall were taken for
+    /// each other in one screen of forty (37.28M read as 37.29M in a window of 1278x719, 29.86M
+    /// as 29.66M in 1342x755 and as 29.96M in 1402x737), and one in five didn't read at all
+    /// (37.28M in 1200x675, 30.46M in 1268x713).
+    #[test]
+    fn a_counter_reads_right_in_windows_of_other_sizes() {
+        // Widths, and how many pixels higher than the screenshot's own shape.
+        const SIZES: [(u32, u32); 10] = [
+            (983, 1),
+            (1089, 2),
+            (1200, 0),
+            (1268, 0),
+            (1278, 0),
+            (1342, 0),
+            (1402, 0),
+            (1474, 2),
+            (1600, 0),
+            (1753, 1),
+        ];
+        let jobs: Vec<_> = COUNTERS
+            .iter()
+            .flat_map(|c| c.2)
+            .flat_map(|&name| SIZES.map(|size| (name, size)))
+            .collect();
+        side_by_side(&jobs, |&(name, (w, taller))| {
+            let hud = if name.contains("_big_hud") { 1.6 } else { 1.0 };
+            let img = fixture(name);
+            let h = (w as f32 * img.h as f32 / img.w as f32).round() as u32 + taller;
+            let c = Canvas::with_hud(img.resize(w, h), hud);
+            let (gold, gems) = Library::get().counters(&c);
+            let shown = counters_on(name).unwrap();
+            // (Only the usual HUD in a small window, or in a picture just 960 wide, is too small
+            // to always read.)
+            let small = hud == 1.0 && (img.w == 960 || w < 1300);
+            assert!(
+                gold == Some(shown.0) || small && gold.is_none(),
+                "gold of {name} at {w}x{h}: {gold:?}"
+            );
+            assert!(
+                gems.is_none_or(|g| g == shown.1),
+                "gems of {name} at {w}x{h}: {gems:?}"
+            );
+        });
+    }
+
+    /// The gold counter of a screenshot at the large HUD, 31.21M: the picture, the coin and
+    /// the area its number is read in.
+    fn gold_counter() -> (Image, Rect, Rect) {
+        (
+            fixture("after_sale_big_hud_960x540"),
+            Rect::new(640, 12, 34, 34),
+            Rect::new(673, 15, 76, 24),
+        )
+    }
+
+    /// One of the sparkles a sale's coins throw off, as the game draws them: light added to
+    /// what is behind it, a star of four thin arms (`arm` px), white in its middle and yellow
+    /// around it.
+    fn sparkle(img: &mut Image, (cx, cy): (i32, i32), arm: i32) {
+        for dy in -arm..=arm {
+            for dx in -arm..=arm {
+                let (x, y) = (cx + dx, cy + dy);
+                if x < 0 || y < 0 || x >= img.w as i32 || y >= img.h as i32 {
+                    continue;
+                }
+                let (near, far) = (dx.abs().min(dy.abs()), dx.abs().max(dy.abs()));
+                let light = 1.6 * (1.0 - far as f32 / arm as f32) / (1 + near * near * 2) as f32;
+                let p = &mut img.px[(y as u32 * img.w + x as u32) as usize];
+                for (c, full) in p.iter_mut().zip([255.0, 215.0, 130.0]) {
+                    *c = (*c as f32 + light * full).min(255.0) as u8;
+                }
+            }
+        }
+    }
+
+    /// Live: 400,000,000 gold too much, twice, with 4x.xxM on the counter: a sparkle in front of
+    /// the number read as another "4". However the sparkles fall, the number is right or none.
+    #[test]
+    fn sparkles_on_the_gold_counter_never_change_its_number() {
+        let (img, coin, area) = gold_counter();
+        let lib = Library::get();
+        assert_eq!(lib.counter_text(&img, coin, area), Some(31_210_000));
+        let mut rng = coinkeeper::bot::Rng::new(7);
+        let (mut right, mut none) = (0, 0);
+        for i in 0..20_000 {
+            let mut lit = img.clone();
+            for _ in 0..1 + rng.below(5) {
+                let at = (650 + rng.below(100) as i32, 8 + rng.below(40) as i32);
+                sparkle(&mut lit, at, 3 + rng.below(9) as i32);
+            }
+            match lib.counter_text(&lit, coin, area) {
+                Some(31_210_000) => right += 1,
+                None => none += 1,
+                Some(g) => panic!("burst {i} reads as {g}"),
+            }
+        }
+        // (Those clear of the number leave it readable.)
+        assert!(right > 1_000 && none > 1_000, "{right} right, {none} none");
+    }
+
+    #[test]
+    fn a_gold_number_cut_off_or_faded_is_right_or_none() {
+        let (img, coin, area) = gold_counter();
+        let lib = Library::get();
+        let want = Some(31_210_000);
+        // Its digits stand at 685 to 731. The area ending (or starting) anywhere in them.
+        for x in 680..735 {
+            let left = Rect::new(area.x, area.y, x - area.x, area.h);
+            let right = Rect::new(x, area.y, area.x + area.w - x, area.h);
+            for cut in [left, right] {
+                let r = lib.counter_text(&img, coin, cut);
+                assert!(r.is_none() || r == want, "{cut:?}: {r:?}");
+            }
+        }
+        // The HUD fading out behind a dialog.
+        for pct in 0..=100u32 {
+            let mut dim = img.clone();
+            for c in dim.px.iter_mut().flatten() {
+                *c = (*c as u32 * pct / 100) as u8;
+            }
+            let r = lib.counter_text(&dim, coin, area);
+            assert!(r.is_none() || r == want, "at {pct}%: {r:?}");
         }
     }
 
