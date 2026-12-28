@@ -2100,15 +2100,20 @@ mod bot {
             .chain(PIECES.iter().map(|p| p.0))
             .flat_map(|n| vision::HUD_SIZES.map(|h| (n, h)))
             .collect();
+        side_by_side(&jobs, |&(name, hud)| check(name, hud));
+    }
+
+    /// Runs `check` on every one of `jobs`, side by side on every core.
+    fn side_by_side<T: Sync>(jobs: &[T], check: impl Fn(&T) + Sync) {
         let next = std::sync::atomic::AtomicUsize::new(0);
         let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
         std::thread::scope(|sc| {
             for _ in 0..threads {
                 sc.spawn(|| {
-                    while let Some(&(name, hud)) =
+                    while let Some(job) =
                         jobs.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
                     {
-                        check(name, hud);
+                        check(job);
                     }
                 });
             }
@@ -3400,41 +3405,90 @@ mod bot {
         }
     }
 
-    /// No screenshot's counters read as a number that isn't on them, at any HUD size: gold is
-    /// between 29.61M and 37.28M in all of them, and gems between 347 and 580. The large HUD's
-    /// 30.46M read as 30 at the usual size (the coin matched inside the big one, and the area
-    /// ended before ".46M": live, 30 million "earned" as the bot started), and a small 29.86M
-    /// as 2986M (its decimal point too faint to read).
+    /// What the counters of the screenshots that show them say, read by eye: gold (in 10,000s, as
+    /// the game rounds it), gems, and the screenshots.
+    #[rustfmt::skip]
+    const COUNTERS: &[(u64, u64, &[&str])] = &[
+        (2986, 347, &[
+            "sell_1280x673", "sell_discounted_1280x673", "sell_out_of_stock_1280x673",
+            "market_1280x673", "city_market_1280x673", "craft_menu_1280x673",
+            "craft_ready_1280x673", "craft_ready_pulse_1280x673", "craft_running_1280x673",
+            "pass_popup_1280x673", "inventory_1600x900", "refuse_warning_1600x900",
+            "city_958x1000", "shop_958x1000", "gift_960x540", "furniture_960x540",
+        ]),
+        (2995, 347, &["crafts_ready_960x540"]),
+        (2961, 347, &["sell_arrows_big_hud_960x540"]),
+        (3024, 347, &[
+            "guild_gift_big_hud_960x540", "shop_big_hud_960x540", "offer_big_hud_960x540",
+            "offer_warning_big_hud_960x540",
+        ]),
+        (3026, 347, &["guild_gift_finish_big_hud_960x540"]),
+        (3034, 347, &["masterpiece_big_hud_960x540"]),
+        (3036, 377, &[
+            "create_listing_big_hud_960x540", "market_listings_big_hud_960x540",
+            "offer_picker_big_hud_960x540", "offer_price_big_hud_960x540",
+            "offer_price_up_big_hud_960x540", "offer_quantity_big_hud_960x540",
+            "offer_quantity_max_big_hud_960x540", "offer_duration_big_hud_960x540",
+            "offer_duration_48h_big_hud_960x540", "slot_purchase_big_hud_960x540",
+        ]),
+        (3038, 377, &["offer_summary_big_hud_960x540"]),
+        (3039, 377, &["camera_off_counter_big_hud_960x540"]),
+        (3045, 377, &["camera_on_counter_big_hud_960x540", "upgrade_trunk_big_hud_960x540"]),
+        (3046, 347, &[
+            "design_big_hud_960x540", "edit_shop_big_hud_960x540",
+            "expand_shop_big_hud_960x540", "furniture_bar_big_hud_960x540",
+            "upgrade_bin_big_hud_960x540", "upgrade_busy_big_hud_960x540",
+            "upgrade_rack_big_hud_960x540", "upgrade_running_big_hud_960x540",
+            "upgrade_complete_shop_big_hud_960x540",
+        ]),
+        (3049, 442, &["upgrade_in_progress_big_hud_960x540"]),
+        (3121, 517, &[
+            "after_sale_big_hud_960x540", "gift_offer_big_hud_960x540",
+            "finish_first_big_hud_960x540", "helper_offer_big_hud_960x540",
+            "sell_gambeson_big_hud_960x540", "refuse_warning_big_hud_960x540",
+            "shop_counter_low_big_hud_960x540", "shop_customers_under_bar_big_hud_960x540",
+            "shop_zoomed_in_big_hud_960x540",
+        ]),
+        (3126, 542, &["store_offers_big_hud_960x540"]),
+        (3131, 567, &[
+            "kings_vaults_big_hud_960x540", "shop_kings_vault_bubble_big_hud_960x540",
+        ]),
+        (3177, 567, &["shop_boots_bubble_big_hud_960x540"]),
+        (3231, 567, &["shop_kings_token_counter_big_hud_960x540"]),
+        (3728, 580, &[
+            "buy_cheap_big_hud_960x540", "buy_dear_big_hud_960x540", "buy_full_big_hud_960x540",
+            "market_offers_big_hud_960x540", "market_expired_big_hud_960x540",
+            "offer_expired_big_hud_960x540", "offer_relisted_big_hud_960x540",
+        ]),
+    ];
+
+    /// The gold and gems written on a screenshot, if it shows them.
+    fn counters_on(name: &str) -> Option<(u64, u64)> {
+        let shown = COUNTERS.iter().find(|c| c.2.contains(&name))?;
+        Some((shown.0 * 10_000, shown.1))
+    }
+
+    /// No screenshot's counters read as a number that isn't on them, at any HUD size. The large
+    /// HUD's 30.46M read as 30 at the usual size (the coin matched inside the big one, and the
+    /// area ended before ".46M": live, 30 million "earned" as the bot started), and a small
+    /// 29.86M as 2986M (its decimal point too faint to read).
     #[test]
     fn a_counter_reads_what_it_shows_or_nothing() {
         let read = std::sync::atomic::AtomicUsize::new(0);
         each_screen(|name, hud| {
             let r = read_hud(name, hud);
+            let shown = counters_on(name);
             if let Some(g) = r.gold {
-                assert!(
-                    (29_610_000..=37_280_000).contains(&g),
-                    "{name} at HUD {hud}: {g}"
-                );
+                assert_eq!(Some(g), shown.map(|s| s.0), "gold of {name} at HUD {hud}");
                 read.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
             if let Some(g) = r.gems {
-                assert!((347..=580).contains(&g), "{name} at HUD {hud}: {g}");
+                assert_eq!(Some(g), shown.map(|s| s.1), "gems of {name} at HUD {hud}");
             }
         });
-        // (Most of the screens show it.)
-        assert!(read.into_inner() >= 60);
+        let shown: usize = COUNTERS.iter().map(|c| c.2.len()).sum();
+        assert!(read.into_inner() >= shown);
 
-        // At some window sizes the "7" of 347 matched a "1" best.
-        let img = fixture("inventory_1600x900");
-        for h in [690, 770, 800, 850, 970] {
-            let r = Library::get().read(&Canvas::new(img.resize(h * 16 / 9, h)));
-            assert!(matches!(r.gems, None | Some(347)), "{h}: {:?}", r.gems);
-            assert!(
-                matches!(r.gold, None | Some(29_860_000)),
-                "{h}: {:?}",
-                r.gold
-            );
-        }
         for (s, v) in [
             ("347", Some(347)),
             ("5,697", Some(5_697)),
@@ -3451,6 +3505,51 @@ mod bot {
         ] {
             assert_eq!(vision::parse_counter(s), v, "{s:?}");
         }
+    }
+
+    /// The same in windows of other sizes. A 6, an 8 and a 9 a few pixels tall were taken for
+    /// each other in one screen of forty (37.28M read as 37.29M in a window of 1278x719, 29.86M
+    /// as 29.66M in 1342x755 and as 29.96M in 1402x737), and one in five didn't read at all
+    /// (37.28M in 1200x675, 30.46M in 1268x713).
+    #[test]
+    fn a_counter_reads_right_in_windows_of_other_sizes() {
+        // Widths, and how many pixels higher than the screenshot's own shape.
+        const SIZES: [(u32, u32); 10] = [
+            (983, 1),
+            (1089, 2),
+            (1200, 0),
+            (1268, 0),
+            (1278, 0),
+            (1342, 0),
+            (1402, 0),
+            (1474, 2),
+            (1600, 0),
+            (1753, 1),
+        ];
+        let jobs: Vec<_> = COUNTERS
+            .iter()
+            .flat_map(|c| c.2)
+            .flat_map(|&name| SIZES.map(|size| (name, size)))
+            .collect();
+        side_by_side(&jobs, |&(name, (w, taller))| {
+            let hud = if name.contains("_big_hud") { 1.6 } else { 1.0 };
+            let img = fixture(name);
+            let h = (w as f32 * img.h as f32 / img.w as f32).round() as u32 + taller;
+            let c = Canvas::with_hud(img.resize(w, h), hud);
+            let (gold, gems) = Library::get().counters(&c);
+            let shown = counters_on(name).unwrap();
+            // (Only the usual HUD in a small window, or in a picture just 960 wide, is too small
+            // to always read.)
+            let small = hud == 1.0 && (img.w == 960 || w < 1300);
+            assert!(
+                gold == Some(shown.0) || small && gold.is_none(),
+                "gold of {name} at {w}x{h}: {gold:?}"
+            );
+            assert!(
+                gems.is_none_or(|g| g == shown.1),
+                "gems of {name} at {w}x{h}: {gems:?}"
+            );
+        });
     }
 
     /// The gold counter of a screenshot at the large HUD, 31.21M: the picture, the coin and
